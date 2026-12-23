@@ -132,6 +132,11 @@ void t_conv_then_alloc() {
 // alignment, freed blocks are reused, realloc moves slab blocks correctly,
 // and frees from another thread come back to the owner.
 #define SLAB_FLAG 0x4000000000000000UL
+#if defined(_WIN32)      // std/mem.sc has no slabs there
+#define IN_SLAB(p) 1
+#else
+#define IN_SLAB(p) ((block_class((unsigned char*)p) & SLAB_FLAG) != 0UL)
+#endif
 
 static unsigned char* g_far[20000];
 
@@ -163,7 +168,7 @@ void t_slabs() {
                 unsigned char* p = (unsigned char*)alloc_raw_(sz);
                 ASSERT_TRUE(p != (unsigned char*)0);
                 ASSERT_EQ((unsigned long)p % 16UL, 0UL);
-                ASSERT_TRUE((block_class((unsigned char*)p) & SLAB_FLAG) != 0UL);
+                ASSERT_TRUE(IN_SLAB(p));
                 unsigned long k = 0UL;
                 while (k < sz) { p[k] = (unsigned char)(i + k); k = k + 1UL; }
                 ps[i] = (unsigned char*)p;
@@ -197,7 +202,7 @@ void t_slabs() {
         unsigned long k = 0UL;
         while (k < 40UL) { r[k] = (unsigned char)(k * 3UL); k = k + 1UL; }
         r = (unsigned char*)realloc_buf_raw_((unsigned char*)r, 700UL);
-        ASSERT_TRUE((block_class((unsigned char*)r) & SLAB_FLAG) != 0UL);
+        ASSERT_TRUE(IN_SLAB(r));
         r = (unsigned char*)realloc_buf_raw_((unsigned char*)r, 5000UL);
         ASSERT_TRUE(r != (unsigned char*)0);
         int same = 1;

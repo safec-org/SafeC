@@ -21,8 +21,8 @@ struct AnalysisResult {
     bool ok() const { return diags.empty(); }
 };
 
-// Static analysis driver: invokes `safec --dump-ast` to obtain the AST for each
-// source file, then runs built-in lint passes over the JSON output.
+// Static analysis driver: runs `safec --lint` on each source file for
+// unused variables and unreachable code, and built-in passes over its text.
 class Analyzer {
 public:
     explicit Analyzer(std::string projectRoot, Manifest manifest,
@@ -33,8 +33,7 @@ public:
     bool analyze();
 
     // Analyze a single file.
-    AnalysisResult analyzeFile(const std::string& srcPath,
-                                const std::vector<std::string>& includeDirs) const;
+    AnalysisResult analyzeFile(const std::string& srcPath) const;
 
     // Print results in a human-readable format.
     static void printResults(const std::vector<AnalysisResult>& results);
@@ -47,19 +46,11 @@ private:
     Manifest    manifest_;
     bool        verbose_;
 
-    // Locate safec binary (same logic as Builder).
-    std::string findSafec() const;
-    std::string findStdDir() const;
     std::vector<std::string> collectSources(const std::string& srcDir) const;
 
-    // Run safec --dump-ast and capture stdout.
-    std::string runDumpAst(const std::string& safecBin,
-                            const std::string& srcPath,
-                            const std::vector<std::string>& includeDirs) const;
-
-    // Lint passes (operate on AST text / raw source lines).
-    std::vector<AnalyzerDiag> lintUnusedVars(const std::string& src,
-                                               const std::string& ast) const;
+    // What the compiler reports ('safec --lint'): SA003, SA008, SA009.
+    std::vector<AnalyzerDiag> lintCompiler(const std::string& srcPath) const;
+    // Lint passes over the source text.
     std::vector<AnalyzerDiag> lintUnsafeBlocks(const std::string& src) const;
     std::vector<AnalyzerDiag> lintNullChecks(const std::string& src) const;
     // Empty 'unsafe { }' block — no statements, so the escape hatch is

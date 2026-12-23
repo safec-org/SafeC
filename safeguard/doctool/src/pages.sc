@@ -196,7 +196,7 @@ static int write_page(const &Crate c, const &String url, const &String title, co
     // reference (url relative to the reference's root, or absolute).
     v.home = String::new();
     struct Value no_home = Value::object();
-    &Value home = util_vget(&c.cfg, "home", &no_home);
+    const &Value home = util_vget(&c.cfg, "home", &no_home);
     struct String home_url = String::from(util_vstr(home, "url", ""));
     if (home_url.len > 0UL) {
         struct String h = rel_href(url, &home_url);

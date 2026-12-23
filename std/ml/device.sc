@@ -28,7 +28,7 @@ static struct DeviceStats g_dev_stats[DEVICE_COUNT];
 // std archive, is the one the linker keeps.
 #if !defined(SAFEC_FEATURE_ROCM) && !defined(SAFEC_FEATURE_CUDA) && !defined(SAFEC_FEATURE_MPS) && \
     !defined(SAFEC_FEATURE_VULKAN) && !defined(SAFEC_FEATURE_WEBGPU)
-void device_link_backends_() __attribute__((weak)) {}
+inline void device_link_backends_() __attribute__((weak)) {}
 #endif
 
 static void device_link_() {

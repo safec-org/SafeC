@@ -51,7 +51,7 @@ static &FloatTensor randn_(unsigned long r, unsigned long c, &Rng rng) {
 // tensors' size; save -> perturb -> load restores the output; a soft update
 // toward a copy with tau 1 is a copy.
 generic<M: Module>
-int module_contract_(&M m, const &FloatTensor x, unsigned long outCols, const &char path) {
+int module_contract_(&M m, &FloatTensor x, unsigned long outCols, const &char path) {
     int ok = 1;
     &FloatTensor y0 = module_predict(m, x);
     unsafe { ok = ok && y0->shape[0] == x->shape[0] && y0->shape[1] == outCols; }
@@ -130,7 +130,7 @@ void t_every_module() {
 }
 
 // ── module_fit / model_fit match the paths they replace ──────────────────────
-static &FloatTensor clf_loss_(&Mlp m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor clf_loss_(&Mlp m, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(m.forward(x), y);
 }
 
@@ -207,12 +207,12 @@ generic<M: Module>
 struct Avg2 {
     M a;
     M b;
-    &FloatTensor forward(const &FloatTensor x);
+    &FloatTensor forward(&FloatTensor x);
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
 };
 generic<M: Module>
-&FloatTensor Avg2::forward(const &FloatTensor x) {
+&FloatTensor Avg2::forward(&FloatTensor x) {
     return tensor_add(self.a.forward(x), self.b.forward(x)).scale((float)0.5);
 }
 generic<M: Module>
@@ -307,7 +307,7 @@ void t_denoise_model_solvers() {
 }
 
 generic<C: CondModule>
-unsigned long cond_rows_(&C m, const &FloatTensor x, const &FloatTensor c) {
+unsigned long cond_rows_(&C m, &FloatTensor x, const &FloatTensor c) {
     &FloatTensor y = m.forward(x, c);
     unsigned long r = 0UL;
     unsafe { r = y->shape[0] * 1000UL + y->shape[1]; }

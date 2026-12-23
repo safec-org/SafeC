@@ -55,8 +55,8 @@ void temporary() {
 
 void defer_in_loop() {
     for (int i = 0; i < 3; i = i + 1) {
-        struct Buf b = mk(i);             // EXPECT-ERROR: from the previous iteration is still live here
-        defer b.drop();
+        struct Buf b = mk(i);
+        defer b.drop();                   // runs at the end of each iteration
     }
 }
 

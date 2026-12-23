@@ -29,6 +29,8 @@ namespace safec {
 
 enum class DebugLevel { None, Lines, Full };
 
+struct PendingMark { size_t defers = 0, joins = 0; };
+
 // ── Code generation environment ───────────────────────────────────────────────
 // Per-function codegen state
 struct FnEnv {
@@ -39,25 +41,28 @@ struct FnEnv {
     llvm::AllocaInst            *returnSlot= nullptr; // for non-void returns
     std::unordered_map<std::string, llvm::AllocaInst *> locals;  // name → alloca
 
+    // How many defers and scoped threads are pending at some point.
+    PendingMark pending() const { return {deferList.size(), scopedJoins.size()}; }
+
     // Labeled loop stack for break/continue
     struct LoopEntry {
         std::string       label;    // empty = unlabeled
         llvm::BasicBlock *breakBB;
         llvm::BasicBlock *continueBB;
-        size_t breakJoins;      // scopedJoins' size at each target: a jump
-        size_t continueJoins;   // there joins the threads above it
+        PendingMark breakKeep;      // what is pending at each target: a jump
+        PendingMark continueKeep;   // there runs the defers and joins above it
     };
     std::vector<LoopEntry> loopStack;
 
     void pushLoop(llvm::BasicBlock *brk, llvm::BasicBlock *cont,
                   const std::string &lbl = "") {
-        loopStack.push_back({lbl, brk, cont, scopedJoins.size(), scopedJoins.size()});
+        loopStack.push_back({lbl, brk, cont, pending(), pending()});
     }
     // A switch is a target for 'break' only; 'continue' keeps the enclosing one.
     void pushSwitch(llvm::BasicBlock *brk) {
         auto *loop = loopStack.empty() ? nullptr : &loopStack.back();
-        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, scopedJoins.size(),
-                             loop ? loop->continueJoins : 0});
+        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, pending(),
+                             loop ? loop->continueKeep : PendingMark{}});
     }
     void popLoop() { if (!loopStack.empty()) loopStack.pop_back(); }
 
@@ -67,12 +72,12 @@ struct FnEnv {
         return nullptr;
     }
 
-    // Defer tracking — LIFO list of deferred stmts
+    // The defers of the blocks being emitted, innermost last. Each block
+    // drops its own when it ends.
     std::vector<Stmt *> deferList;
     // The name → storage bindings in effect where each defer was written
-    // (parallel to deferList): defers are emitted at function exit, after
-    // genCompound has already restored the bindings of blocks they were
-    // declared in, so each one is emitted with its own snapshot.
+    // (parallel to deferList): a jump emits them from an inner block, where
+    // a name can mean another variable.
     std::vector<std::unordered_map<std::string, llvm::AllocaInst *>> deferLocals;
     // The spawn_scoped calls of the blocks being emitted, innermost last.
     // Each block joins its own when it ends (see endBlock). 'live' says at
@@ -85,11 +90,11 @@ struct FnEnv {
     };
     std::vector<ScopedJoin> scopedJoins;
     // The blocks being emitted, outermost first: which one (the statement or
-    // switch case), and scopedJoins' size where it starts.
-    struct Block { const void *key; size_t joins; };
+    // switch case), and what is pending where it starts.
+    struct Block { const void *key; PendingMark start; };
     std::vector<Block> blocks;
-    // Each label's enclosing blocks, and, once it was emitted, what was
-    // pending where they start and at the label itself: what a goto there keeps.
+    // Each label's enclosing blocks, and, once it was emitted, how many scoped
+    // threads were pending where they start and at the label itself.
     struct LabelInfo {
         std::vector<const void *> blocks;
         std::vector<size_t>       blockJoins;
@@ -186,6 +191,7 @@ private:
     void genSwitch(SwitchStmt &s, FnEnv &env);
     void genReturn(ReturnStmt &s, FnEnv &env);
     void genVarDecl(VarDeclStmt &s, FnEnv &env);
+    void initStaticLocal(VarDeclStmt &s, llvm::GlobalVariable *gv, llvm::GlobalVariable *guard, FnEnv &env);
     // Coerce a scalar int/float value to exactly match targetTy (same-kind
     // width mismatches only — int<->int via zext/trunc, float<->float via
     // fpext/fptrunc; no-op if already matching or not a scalar pair). Used
@@ -222,22 +228,19 @@ private:
     void genExprStmt(ExprStmt &s, FnEnv &env);
     void genMatch(MatchStmt &s, FnEnv &env);
     void genAsm(AsmStmt &s, FnEnv &env);
-    // isErrorPath = false (a normal explicit 'return' or a function falling
-    // off its own end): runs plain 'defer's only — 'errdefer's are for the
-    // error path exclusively and must NOT fire here.
-    // isErrorPath = true (a try-propagated failure unwinding the
-    // function): runs *both* — general cleanup ('defer') still needs to
-    // happen, plus whatever error-specific cleanup ('errdefer') was
-    // registered.
-    // Both also join every scoped thread still running.
-    void emitDefers(FnEnv &env, bool isErrorPath = false);
-    // Joins the scoped threads above the first 'keep', newest first. They
-    // stay registered: the same ones are joined again on other paths.
-    void emitScopedJoins(FnEnv &env, size_t keep);
+    // Emits what is pending above 'keep', newest first: defers, and the joins
+    // of scoped threads. They stay registered: the same ones are emitted
+    // again on other paths.
+    enum class DeferExit {
+        Leave,     // leaving a block or the function: plain 'defer's
+        Error,     // a failing 'try': 'errdefer's too
+    };
+    void emitDefers(FnEnv &env, PendingMark keep, DeferExit how);
     void emitScopedJoin(const FnEnv::ScopedJoin &j, FnEnv &env);
-    void beginBlock(FnEnv &env, const void *key) { env.blocks.push_back({key, env.scopedJoins.size()}); }
+    // A block's defers and scoped threads end with it.
+    void beginBlock(FnEnv &env, const void *key) { env.blocks.push_back({key, env.pending()}); }
     void endBlock(FnEnv &env);
-    size_t joinsKeptByGoto(FnEnv &env, const std::string &label) const;
+    PendingMark keptByGoto(FnEnv &env, const GotoStmt &gs) const;
 
     // ── Expression codegen ────────────────────────────────────────────────────
     // Returns the LLVM value of the expression (always an rvalue / load result)
@@ -364,6 +367,9 @@ private:
     // Global symbol table (name → llvm::Value*)
     std::unordered_map<std::string, llvm::Value *>   globals_;
     // Storage (allocas / globals) of variables declared 'volatile'.
+    // Static locals' storage and init guard. A defer's body is emitted once
+    // per path that runs it; all of them share the variable.
+    std::unordered_map<const VarDeclStmt *, std::pair<llvm::GlobalVariable *, llvm::GlobalVariable *>> staticLocals_;
     std::unordered_set<const llvm::Value *>          volatileStorage_;
     // String literal cache
     std::unordered_map<std::string, llvm::GlobalVariable *> strLits_;

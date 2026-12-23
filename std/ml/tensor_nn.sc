@@ -288,7 +288,7 @@ void AdamState::drop() {
 // ══ Pooling ═══════════════════════════════════════════════════════════════════
 
 // ── 1D max pooling ───────────────────────────────────────────────────────────
-&FloatTensor FloatTensor::maxpool1d(unsigned long kernel, unsigned long stride) const {
+&FloatTensor FloatTensor::maxpool1d(unsigned long kernel, unsigned long stride) {
     unsafe { tensor_host_raw_((FloatTensor*)self); }
     unsigned long ndim; unsigned long lastDim;
     unsafe { ndim = self->ndim; lastDim = self->shape[ndim - 1UL]; }

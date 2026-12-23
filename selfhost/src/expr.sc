@@ -1198,6 +1198,9 @@ int check_match_expr(int e) {
 
 int check_try(int e) {
     int t = check_expr(g_node[e].a);
+    if (g_in_defer > 0) {
+        err_at(e, "'try' can't be used in the body of a 'defer': it would return while the block is already being left; use 'match'");
+    }
     if (g_ty[t].kind != TY_OPT) {
         if (is_err(t) == 0) {
             msg_reset();

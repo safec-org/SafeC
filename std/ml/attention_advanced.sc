@@ -176,7 +176,7 @@ static &FloatTensor __row_cyclic_shift(&FloatTensor in, unsigned long shift) {
     return out;
 }
 
-&FloatTensor windowed_attention_forward(const &FloatTensor Q, const &FloatTensor K, const &FloatTensor V,
+&FloatTensor windowed_attention_forward(&FloatTensor Q, &FloatTensor K, &FloatTensor V,
                                     unsigned long windowSize, unsigned long shift) {
     unsafe { tensor_host_raw_((FloatTensor*)Q); }
     unsigned long seqLen; unsigned long dim;

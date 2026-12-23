@@ -102,6 +102,41 @@ std::vector<ManifestParser::Token> ManifestParser::tokenize(
     return tokens;
 }
 
+// ── unknown names ─────────────────────────────────────────────────────────────
+
+std::string didYouMean(const std::string& word, const std::vector<std::string>& known) {
+    std::string best;
+    size_t bestDist = word.size() < 4 ? 2 : 3;   // at most 1 or 2 edits
+    for (auto& k : known) {
+        std::vector<size_t> row(k.size() + 1);
+        for (size_t j = 0; j <= k.size(); ++j) row[j] = j;
+        for (size_t i = 1; i <= word.size(); ++i) {
+            size_t diag = row[0];
+            row[0] = i;
+            for (size_t j = 1; j <= k.size(); ++j) {
+                size_t cost = std::min({ row[j] + 1, row[j - 1] + 1, diag + (word[i - 1] != k[j - 1]) });
+                diag = row[j];
+                row[j] = cost;
+            }
+        }
+        if (row[k.size()] < bestDist) { bestDist = row[k.size()]; best = k; }
+    }
+    return best.empty() ? "" : "; did you mean '" + best + "'?";
+}
+
+static std::vector<std::string> knownKeys(const std::string& table) {
+    if (table == "package")
+        return { "name", "version", "author", "description", "license", "repository", "homepage",
+                 "documentation", "readme", "keywords" };
+    if (table == "build")
+        return { "edition", "output", "srcs", "cflags", "libs", "lib_dirs", "lto", "blas", "crate_type",
+                 "frameworks", "objc_arc", "compat_preprocessor", "std", "std_prebuilt" };
+    if (table == "dependencies")
+        return { "name", "version", "path", "lib", "include", "build", "sources", "defines", "cflags",
+                 "cmake_args", "frameworks" };
+    return {};
+}
+
 // ── buildManifest ─────────────────────────────────────────────────────────────
 
 Manifest ManifestParser::buildManifest(const std::vector<Token>& tokens,
@@ -157,6 +192,13 @@ Manifest ManifestParser::buildManifest(const std::vector<Token>& tokens,
                      tok.value != "build.linux" && tok.value != "build.windows")
                 throw std::runtime_error(srcName + ": unknown table [" + tok.value + "]; per-platform "
                                          "settings go in [build.macos], [build.linux] or [build.windows]");
+            else if (tok.value.rfind("build.", 0) != 0) {
+                static const std::vector<std::string> kTables = {
+                    "package", "build", "dependencies", "features", "bundle", "publish" };
+                if (std::find(kTables.begin(), kTables.end(), tok.value) == kTables.end())
+                    throw std::runtime_error(srcName + ": unknown table [" + tok.value + "]" +
+                                             didYouMean(tok.value, kTables));
+            }
             continue;
         }
         if (platformKey(tok)) continue;
@@ -236,6 +278,15 @@ Manifest ManifestParser::buildManifest(const std::vector<Token>& tokens,
         else if (tok.key.rfind("features.", 0) == 0) {
             std::string featName = tok.key.substr(9);
             m.features.push_back({featName, splitList(tok.value)});
+        }
+        else {
+            size_t dot = tok.key.find('.');
+            std::string sec = tok.key.substr(0, dot), k = tok.key.substr(dot + 1);
+            if (sec.empty())
+                throw std::runtime_error(srcName + ": '" + k + "' is outside any table; it goes under "
+                                         "[package], [build], ...");
+            throw std::runtime_error(srcName + ": unknown key '" + k + "' in [" + sec + "]" +
+                                     didYouMean(k, knownKeys(sec)));
         }
     }
     flushDep();

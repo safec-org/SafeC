@@ -171,6 +171,20 @@ These are not implemented, and the error is a parse or name error:
   `std/gui/*`, `std/prelude.h`, which includes all of it, ...), and
   anything else that needs an operating system: files, sockets, threads.
 - More than one translation unit.
+- Some C declaration syntax: `unsigned x` without `int`, struct fields and
+  globals declared in one list (`int x, *y;`), enumerators given as
+  constant expressions, `typedef struct { ... } T;`, nested braces and
+  string literals as array initializers, `int a[] = {...}` at file scope,
+  octal escapes, `.5` and hex floats.
+
+These safec errors are not reported (the program compiles):
+
+- Slices of locals that escape or outlive their block, container slices
+  used after the container changed, and writes to `const` objects through
+  `&x`, a slice or a non-`const` method.
+- A function that can end without returning a value, constant division by
+  zero, constant shifts out of range, and casts from `&stack` to a longer
+  region.
 
 ## Differences
 

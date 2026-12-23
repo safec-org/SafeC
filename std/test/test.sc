@@ -6,6 +6,7 @@
 namespace std {
 
 extern int    printf(const char* fmt, ...);
+extern int    fflush(CFile_* stream);
 extern int    strcmp(const char* a, const char* b);
 extern unsigned char*  memset(unsigned char* p, int v, size_t n);
 extern unsigned char*  memcpy(unsigned char* d, const unsigned char* s, size_t n);
@@ -106,6 +107,9 @@ void TestSuite::run() {
                        self.cases[i].fail_expr);
             }
         }
+        // To a file or a pipe stdout is buffered: flush, so a later test that
+        // crashes or hangs doesn't take these results with it.
+        unsafe { fflush((CFile_*)0); }
         i = i + 1;
     }
 }

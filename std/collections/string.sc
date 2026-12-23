@@ -199,7 +199,7 @@ inline int String::push_n_(const &char data, unsigned long n) {
     return 1;
 }
 
-inline int String::push_str(&String other) {
+inline int String::push_str(const &String other) {
     unsafe { return self.push((const char*)other.data); }
 }
 
@@ -756,7 +756,7 @@ unsigned long String::split_whitespace([]String out) const {
 }
 
 // ── Comparison ────────────────────────────────────────────────────────────────
-inline int String::eq(&String other) const {
+inline int String::eq(const &String other) const {
     if (self.len != other.len) { return 0; }
     unsafe { return safe_memcmp_raw_((const unsigned char*)self.data, (const unsigned char*)other.data, self.len) == 0; }
 }
@@ -765,14 +765,14 @@ inline int String::eq_cstr(const &char other) const {
     unsafe { return str_cmp((const char*)self.data, other) == 0; }
 }
 
-inline int String::cmp(&String other) const {
+inline int String::cmp(const &String other) const {
     unsafe { return str_cmp((const char*)self.data, (const char*)other.data); }
 }
 
-int String::lt(&String other) const { return self.cmp(other) < 0; }
-int String::gt(&String other) const { return self.cmp(other) > 0; }
+int String::lt(const &String other) const { return self.cmp(other) < 0; }
+int String::gt(const &String other) const { return self.cmp(other) > 0; }
 
-inline int String::eq_ignore_case(&String other) const {
+inline int String::eq_ignore_case(const &String other) const {
     if (self.len != other.len) { return 0; }
     unsigned long i = 0UL;
     while (i < self.len) {

@@ -16,7 +16,8 @@
 .PARAMETER Version
     Release tag to install, as listed on
     https://github.com/safec-org/SafeC/releases (v<version>). Default: the
-    newest release, including pre-releases.
+    newest stable release, or the newest pre-release while there is no
+    stable one.
 
 .PARAMETER Std
     The prebuilt std sections to install, comma-separated: core (std/*.sc),
@@ -84,18 +85,24 @@ if ($addStd) {
 if (-not $Version) { $Version = "latest" }
 
 # ── Resolve download URL ──────────────────────────────────────────────────────
-# GitHub's /releases/latest skips pre-releases (and 404s when every release
-# is one, as with 1.0.0-beta-N), so "latest" reads the release list instead,
-# which is newest-first and includes them, and takes the first with our asset.
+# /releases/latest is the newest stable release, and a 404 while every
+# release is a pre-release; /releases lists those too, newest first, and the
+# first with our asset is taken.
+$headers = @{ "User-Agent" = "safec-install-script" }
 if ($Version -eq "latest") {
-    $apiUrl = "https://api.github.com/repos/$Repo/releases"
+    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    try { Invoke-RestMethod -Uri $apiUrl -Headers $headers | Out-Null }
+    catch {
+        $apiUrl = "https://api.github.com/repos/$Repo/releases"
+        Info "No stable release yet; taking the newest pre-release"
+    }
 } else {
     $apiUrl = "https://api.github.com/repos/$Repo/releases/tags/$Version"
 }
 
 Info "Resolving release ($Version)..."
 try {
-    $releases = @(Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "safec-install-script" })
+    $releases = @(Invoke-RestMethod -Uri $apiUrl -Headers $headers)
 } catch {
     Die "Failed to query GitHub Releases API: $_"
 }
@@ -117,6 +124,22 @@ try {
     Info "Downloading..."
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
     Ok "Downloaded $([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB"
+
+    # The release's SHA256SUMS lists every archive's checksum. Releases up to
+    # v1.0.0-beta-7 have none.
+    $sumsInfo = $release.assets | Where-Object { $_.name -eq "SHA256SUMS" } | Select-Object -First 1
+    if ($sumsInfo) {
+        $sumsPath = Join-Path $tmpDir "SHA256SUMS"
+        Invoke-WebRequest -Uri $sumsInfo.browser_download_url -OutFile $sumsPath -UseBasicParsing
+        $want = Get-Content $sumsPath | ForEach-Object { ,($_ -split '\s+\*?') } |
+            Where-Object { $_[1] -eq $asset } | ForEach-Object { $_[0] } | Select-Object -First 1
+        $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+        if (-not $want) { Die "SHA256SUMS of this release doesn't list $asset" }
+        if ($got -ne $want) { Die "Checksum mismatch for ${asset}: expected $want, got $got. Nothing was installed." }
+        Ok "Checksum verified"
+    } else {
+        Warn "This release has no SHA256SUMS; the download was not checked"
+    }
 
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
     $extractedDir = Get-ChildItem -Path $tmpDir -Directory | Where-Object { $_.Name -like "safec-*" } | Select-Object -First 1

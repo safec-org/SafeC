@@ -20,6 +20,77 @@ release tags.
   only with such handles): it would join the thread twice.
 - `spawn_scoped` in a loop's condition or increment is an error (also in
   scc): no block ends there to join each thread.
+- **A `defer` runs at the end of its block**, as documented, and wherever a
+  `break`, `continue`, `goto`, `return` or failing `try` leaves that block.
+  It ran when the function returned: also when its branch wasn't taken (so
+  it could free what was never allocated), and only once for a loop. An
+  `errdefer` covers a failing `try` in its own block. `malloc_defer(n)`
+  frees at the end of the block too. A `defer` inside an `if` that was meant
+  to run at the end of the function goes outside it, with the condition
+  inside: `defer { if (opened) close(fd); }`.
+- `if (c) defer f();` (also after `else`, a loop's head and in a match arm)
+  is an error, since `f()` would run right away. So are `return`, `goto`,
+  `try`, and a `break` or `continue` that leaves the `defer`'s body (`return`
+  there crashed the compiler), and a `goto` that jumps over a `defer` in
+  effect at its label.
+- **`static_assert` inside a function is evaluated.** It was ignored there,
+  also in generic instances: `Chan<T>` with a `T` over 8 bytes compiled and
+  overran its slots. A condition that isn't constant is an error.
+- **`const` is enforced through references, slices and methods.** `&x` of a
+  const object is a `const &T`, a slice of one is a `[]const T`, a
+  `const &T` no longer converts to `&T`, elements and fields of const
+  objects can't be assigned, and a method that isn't declared `const` can't
+  be called on one. Before, `set(&x)` changed a `const int x`, and crashed
+  on a `static const` one. To fix the new errors, declare the parameter
+  `const &T` (or the method `const`) where it only reads. A function that
+  takes `const &T` still fits a callback type that passes `&T`.
+- **Slices are checked for how long their memory lives.** Returning a slice
+  of a local array (directly, in a struct, or through a call), leaving one
+  in a global or in the caller's memory, and using one after its block ended
+  are errors, as they were for references. So is using a container's slice
+  or reference after the container may have grown or was dropped
+  (`Vec::as_slice()` then `push()`, `String::as_bytes()` then `drop()`).
+- A struct holding a `&stack` reference to a local can't be returned.
+- Casting a `&stack` reference to `&static`, `&heap` or `&arena<R>`, or a
+  `const &T` to `&T`, requires `unsafe`.
+- `std/ml`: functions that record their inputs in the autograd graph
+  (`tensor_conv2d`, the losses, `forward()`, ...) take `&FloatTensor`, not
+  `const &FloatTensor`, since `backward()` writes the inputs' gradients.
+
+- A function that returns a value must return one on every path (`main`
+  excepted). A constant division by zero, a constant shift by the type's
+  width or more, a constant array index out of range (`a[1 + 2]`), a
+  negative array size, an integer literal too large for any type, duplicate
+  struct fields and braces initializing a union are errors too.
+- A cast between a struct, tuple or optional and anything else, comparing
+  such values (or arrays and slices) directly, and comparing an integer
+  with a floating-point number (`d > 0`; write `d > 0.0`) are errors. They
+  failed LLVM's verifier before.
+- `safeguard` rejects a `Package.toml` with a key or table it doesn't know,
+  naming the likely one (`unknown key 'libz' in [build]; did you mean
+  'libs'?`); they were ignored.
+- `int* a, b;` declares `b` as an `int`, as in C (it was an `int*`).
+
+### Added
+
+- More of C compiles as written: `unsigned x`, `long int`, `int const x`,
+  `register`; lists of fields, globals and typedefs (`int x, *y, z[2];`);
+  constant expressions as enumerators and case labels (`A = 1 << 3`);
+  anonymous enums; `typedef struct { ... } T, *PT;`; `struct T;`; types and
+  typedefs declared inside functions; nested initializers
+  (`{{1, 2}, {3, 4}}`), `char s[] = "text"`, `T a[] = {...}` at file scope,
+  addresses, strings, functions and enumerators in global initializers;
+  arrays of function pointers (`int (*ops[2])(int)`); `T* p = 0`, and
+  `p = &x` without a cast inside `unsafe`; `.5`, hex floats and octal
+  escapes (`"\033[0m"` was a NUL followed by `33[0m`).
+- `safec --lint` and `safeguard lint`: unused variables (SA003) and
+  statements that are never reached (SA008).
+- A floating-point condition (`if (d)`), as in C.
+- The install scripts check the download against the release's SHA256SUMS,
+  and install the newest stable release once there is one.
+- Release builds for Linux arm64 and Intel Macs.
+- A warning for an integer with a leading 0 whose value differs from C's
+  (`017` is 17 in SafeC; octal is `0o17`).
 
 ### Fixed
 
@@ -30,6 +101,66 @@ release tags.
   start joined at the end of its block.
 - A value dropped by a `defer` written before the `spawn_scoped` that borrows
   it is accepted: the thread is joined before that `defer` runs.
+- A static local inside a `defer` is one variable; each `return` had its own.
+- `malloc_defer` works directly in a `case` of a `switch`.
+- Comparing a `vec<T, N>` with a number or another vector type is an error; it
+  failed LLVM's verifier.
+- **std/tls: a digits-and-dots host that isn't a full IPv4 address
+  (`https://127.1/`) skipped the certificate's name check** with the OpenSSL
+  backend: any certificate from a trusted CA was accepted. It is an error
+  now, as it was with SafeC's own backend.
+- **Operands of compound assignments are checked** as those of `a + b` are:
+  `p &= q`, `d %= d`, `opt += 1` and an overloaded struct's `s += t` failed in
+  LLVM. `d += n` with a floating-point `d` and an integer `n` works, and so
+  does `n + p` for a pointer `p`. `p * n`, `p + q` and `d % d` are errors.
+- A call of a generic function or method with too few or too many arguments,
+  or a generic method's argument of the wrong type, is an error; it failed in
+  LLVM.
+- **A function whose definition disagrees with its prototype** (`int f(int);`
+  then `long f(int a) {...}`) is an error. Its callers read the wrong type.
+- A generic struct that contains itself by value, or a call of a function
+  whose result type is unknown or incomplete, is a located error, not a
+  crash.
+- `if (c) int x = 1;` (also after `else`, a loop's head and `defer`) is an
+  error, as in C: `x` stayed visible after it, set or not.
+- `if const` works inside `match` arms, `defer` and labelled statements, and
+  a `consteval` call at run time is found there, in `unsafe` blocks and under
+  casts too.
+- Casts between floating-point numbers and pointers are errors.
+- `v[i] op= x` on a vector's lane added for every operator but `-=`, `*=` and
+  `/=`.
+- A union's payload counted an array, slice or optional as 8 bytes and
+  ignored padding, so storing a larger variant wrote past the union.
+  Payloads are now as large and as aligned as the largest variant.
+- `sizeof(x)` of a variable was 0; it is the size of the variable.
+- Braces on a struct with bit-fields wrote the wrong fields.
+- A struct that contains itself by value, `void v;`, and a name that is no
+  type (`Foo x;`) are reported where they are written; they crashed the
+  compiler or failed LLVM's verifier at 1:1. So are redefinitions.
+- `p = &x` inside a nested block, where `p` and `x` belong to the same outer
+  block, is no longer reported as escaping.
+- Statements after a `break` in a `case`, with a label among them, generated
+  invalid code.
+- `Box<Nope>` with an unknown type is reported where it is written.
+- `0of` crashed the compiler; a literal with no digits is an error.
+- `safeguard run` exits with 1, not 255, when the build fails, and an
+  unknown command suggests the likely one instead of printing all the help.
+- `t.1.0` parses as two tuple accesses.
+- `GuiTypeface::load_memory()` with an empty buffer kept a pointer to its
+  own stack; `LFQueue::drop()` read its slice after freeing it.
+- A cast to an array type (`(int[])0`) crashed the compiler; it is an error.
+- **Windows.** std's own tests run there now, which found: programs using
+  `std/ml` didn't link (two weak definitions of one function), nor did ones
+  using `fenv_raise`, `signal_kill` or `signal_pause`; `FE_*` had Linux's
+  values; `signal_raise` of a signal Windows doesn't have ended the program
+  (it returns -1); a refused async connect could be reported as connected;
+  a pipe's end of file was an error, and a pipe held 4 KB instead of 64;
+  `time_gmtime` and `time_localtime` returned zeros; `mutex_trylock`
+  succeeded in the thread that already held the lock; `rwlock_tryrdlock`
+  and `rwlock_trywrlock` could report a lock they didn't get;
+  `HttpServer::stop()` waited for idle connections to time out.
+- `TestSuite` flushes after each test, so a crash or hang in a later one
+  doesn't lose the results so far.
 
 ## [1.0.0-beta-7] - 2026-10-27
 

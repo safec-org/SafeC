@@ -157,6 +157,21 @@ void order() {
     spawn_scoped(work, null);
 }
 
+// ... in every block, and on every way out of it.
+void order_inner() {
+    struct Counter c; c.n = 0;
+    for (int i = 0; i < 3; i = i + 1) {
+        defer { c.n = 0; put('1'); }
+        long long h = spawn_scoped(work, &c);
+        defer { join(h); put('2'); }
+        spawn_scoped(work, null);
+        if (i == 0) { continue; }
+        if (i == 1) { put('.'); break; }
+    }
+    { defer spawn_scoped(work, null); put(';'); }
+    put(';');
+}
+
 int g_bad = 0;
 void expect(const char* want) {
     int i = 0;
@@ -192,5 +207,6 @@ int main() {
     match (fails()) { case some(v): { return 104; } case none: {} }
     expect("abBA");
     order(); expect("abB2A1");
+    order_inner(); expect("abBA21cd.DC21;eE;");
     return g_bad;
 }

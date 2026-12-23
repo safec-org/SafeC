@@ -486,6 +486,7 @@ struct ContinueStmt : Stmt {
 
 struct GotoStmt : Stmt {
     std::string label;
+    int deferDepth = 0;   // how many of the function's defers stay pending at the label (Sema)
     GotoStmt(std::string lbl, SourceLocation l)
         : Stmt(StmtKind::Goto, l), label(std::move(lbl)) {}
 };
@@ -565,6 +566,8 @@ struct IfConstStmt : Stmt {
 };
 
 // ── defer / errdefer ──────────────────────────────────────────────────────────
+// Runs when control leaves the block it is written in: at the block's end and
+// on every break, continue, goto, return and failing 'try' that leaves it.
 struct DeferStmt : Stmt {
     StmtPtr body;
     bool    isErrDefer = false;  // errdefer: only runs on error path
@@ -593,6 +596,7 @@ struct MatchArm {
 struct MatchStmt : Stmt {
     ExprPtr               subject;
     std::vector<MatchArm> arms;
+    bool exhaustive = false;   // set by Sema: some arm always runs
     MatchStmt(ExprPtr s, std::vector<MatchArm> a, SourceLocation l)
         : Stmt(StmtKind::Match, l), subject(std::move(s)), arms(std::move(a)) {}
 };
@@ -621,6 +625,7 @@ struct SwitchCase {
 struct SwitchStmt : Stmt {
     ExprPtr                 controlling;
     std::vector<SwitchCase> cases;
+    bool exhaustive = false;   // set by Sema: 'default', or every enumerator
     SwitchStmt(ExprPtr c, std::vector<SwitchCase> cs, SourceLocation l)
         : Stmt(StmtKind::Switch, l), controlling(std::move(c)), cases(std::move(cs)) {}
 };

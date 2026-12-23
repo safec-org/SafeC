@@ -42,7 +42,8 @@
 //    into the states where it is true and false, through '&&', '||', '!',
 //    ',' and constants), break/continue/goto/
 //    return/'try' carry their state to their targets, defers run where
-//    CodeGen runs them (at each return, in reverse registration order), and
+//    CodeGen runs them (wherever control leaves their block, in reverse
+//    order), and
 //    each loop (and a function with labels) is iterated until its head state
 //    stops growing. Diagnostics are only collected on the final pass over
 //    a converged loop, so every report is against the fixpoint.
@@ -80,6 +81,7 @@ namespace {
 constexpr uint8_t kFreed = 1;   // std::dealloc() may have freed it
 constexpr uint8_t kReset = 2;   // an arena reset/destroy/free_to may have invalidated it
 constexpr uint8_t kMoved = 4;   // an element reference whose buffer a realloc may have moved
+constexpr uint8_t kScope = 8;   // points into a local variable whose block has ended
 constexpr int kMaxDerefs = 3;   // deeper entry paths share one collapsed object
 constexpr int kMaxIters  = 200;
 
@@ -234,6 +236,18 @@ const ReferenceType *refOf(const TypePtr &t0) {
     if (t->kind == TypeKind::Reference) return static_cast<const ReferenceType *>(t.get());
     if (t->kind == TypeKind::Optional) return refOf(static_cast<OptionalType &>(*t).inner);
     return nullptr;
+}
+bool isSliceTy(const TypePtr &t0) {
+    TypePtr t = stripNewtype(t0);
+    if (t && t->kind == TypeKind::Optional) return isSliceTy(static_cast<OptionalType &>(*t).inner);
+    return t && t->kind == TypeKind::Slice;
+}
+// A checked pointer: a data reference or a slice (not a raw pointer, whose
+// lifetime is the programmer's business, nor a function reference).
+bool isBorrowTy(const TypePtr &t) {
+    const ReferenceType *rt = refOf(t);
+    if (rt) return !(rt->base && rt->base->kind == TypeKind::Function);
+    return isSliceTy(t);
 }
 bool isRawPtr(const TypePtr &t0) {
     TypePtr t = stripNewtype(t0);
@@ -407,10 +421,8 @@ private:
     struct Target { std::string label; bool isSwitch; State brk, cont; size_t depth = 0; };
     std::vector<Target> targets_;
     std::map<std::string, State> labels_;
-    std::vector<std::pair<int, const DeferStmt *>> defers_;   // (preorder index, stmt)
-    std::unordered_map<const Stmt *, int> order_;
-    std::unordered_map<const Stmt *, int> blockEnd_;   // a block's last preorder index
-    int curPos_ = 0;
+    struct Pending { const DeferStmt *ds; int unsafe; };   // unsafe_ where it was written
+    std::vector<Pending> defers_;   // of the blocks being walked, innermost last
     int inDefer_ = 0;
     std::vector<std::pair<std::string, int>> binds_;
     int retObj_ = -1;
@@ -457,6 +469,7 @@ private:
     void freshAlloc(int mr, int old, const std::string &region);
     void freeObjs(const VSet &v);
     void moveObjs(const VSet &v);
+    void staleBorrows(const VSet &v);
     void resetRegion(const std::string &region, bool fromUnknownMark);
     void freeTo(const std::string &region, const VSet &marks);
     State join(const State &a, const State &b);
@@ -506,12 +519,12 @@ private:
         TypePtr ty;
         std::string name;
         SourceLocation decl;
-        const VarDecl *vd = nullptr;
         bool pseudo = false;   // *self of a destructor ('consume' method)
     };
     std::unordered_map<int, OwnVar> ownVars_;
     struct Frame {
         const Stmt *s; std::vector<int> objs; std::vector<int> locals;
+        size_t defers = 0;   // how many were pending outside it
         bool joins = true;   // a block CodeGen joins scoped threads at the end of
     };
     // Scoped threads: the referents lent to each (State::lent) and where.
@@ -519,7 +532,8 @@ private:
         SourceLocation loc; bool mut;
         bool sync;      // a synchronized type, still usable here
         size_t frame;   // the block that joins it (index in frames_)
-        int pos;        // its statement (order_)
+        size_t defers;  // how many were pending: the later ones run before the join
+        int pos;        // its place in the function (spawnPos_)
     };
     std::unordered_map<int, SpawnInfo> spawns_;               // token -> spawn site
     std::unordered_map<const Expr *, int> spawnTok_;          // spawn_scoped call -> token
@@ -534,25 +548,26 @@ private:
     void setHandle(const std::vector<CellRef> &dst, const Expr *value);
     void joinHandle(const Expr &h, SourceLocation loc);
     void joinScoped(size_t frame, int afterPos = INT_MAX);
-    bool isBody(const Frame &f) const { return f.s == fn_.body.get(); }
+    template <class Pred> void threadsJoined(Pred which);
     std::string objName(int obj) const;
     std::vector<Frame> frames_;
     std::vector<const Expr *> pending_;                 // must-drop temporaries not yet consumed
     std::map<OwnKey, SourceLocation> goneAt_;           // where a slot was last dropped/moved
-    std::vector<std::set<const VarDecl *>> deferVars_;  // parallel to defers_: variables each defer names
     std::unordered_map<std::string, std::set<const Stmt *>> labelScopes_; // label -> enclosing blocks
-    std::unordered_map<std::string, int> labelPos_;                       // label -> its statement (order_)
+    std::unordered_map<std::string, int> labelPos_;       // each label's place in the function,
+    std::unordered_map<const Expr *, int> spawnPos_;      // and each spawn_scoped call's
     bool isDtor_ = false;          // fn_ is drop() or a 'consume' method
     bool refDropReported_ = false;
     void refDropCheck(const Expr *place, SourceLocation loc);
+    void scopeEnd(const std::vector<int> &locals);
+    void escapeCheck(SourceLocation loc);
     int selfObj_ = -1;             // the object *self is, in a destructor
     std::set<std::string> dtorFields_;   // fields of *self a destructor drops or moves
     SourceLocation endLoc_;
     bool mustDrop(const TypePtr &t) const;
     bool tracked(int obj) const { return ownVars_.count(obj) != 0; }
     void ownLeaves(const TypePtr &t, const std::string &path, std::vector<std::string> &out, int depth = 0);
-    void ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name,
-                    const VarDecl *vd);
+    void ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name);
     std::vector<std::map<OwnKey, uint8_t>::iterator> ownOverlap(int obj, const std::string &path);
     void ownUse(const std::vector<CellRef> &cells, SourceLocation loc, bool write);
     void ownMove(Expr &e, const EV &v, uint8_t kind);
@@ -564,11 +579,13 @@ private:
     void ownFlush();
     void ownExitFrame(const Frame &f, SourceLocation loc, const char *how);
     void ownExitAbove(size_t depth, SourceLocation loc, const char *how);
-    void ownExitForGoto(const std::string &label, SourceLocation loc);
-    bool keptByDefer(int obj) const;
+    void ownExitForGoto(const GotoStmt &gs);
+    void pushFrame(const Stmt *s, bool joins = true) { frames_.push_back({s, {}, {}, defers_.size(), joins}); }
+    void popFrame() { defers_.resize(frames_.back().defers); frames_.pop_back(); }
+    void runDefers(size_t from, size_t to, bool isError);
     std::string ownDesc(int obj, const std::string &path) const;
     std::string danglingIn(const VSet &v) const;
-    void ownCheckVal(const Expr &e, const VSet &v);
+    bool ownCheckVal(const Expr &e, const VSet &v);
     void ownCheckObjTokens(int obj, SourceLocation loc);
     int ownToken(const Expr &site, const std::vector<OwnKey> &owners);
     void ownEndFunction();
@@ -583,12 +600,23 @@ public:
     FlowDriver(DiagEngine &diag, const std::vector<FunctionDecl *> &fns, const Sema &sema)
         : sema(sema), diag_(diag), fns_(fns) {}
     const Sema &sema;
+    // Type checking already failed: its own region errors cover '&stack'
+    // references leaving their scope, so don't report those twice.
+    bool hadErrors = false;
     void run();
     FunctionDecl *bodyOf(FunctionDecl *fd) const {
         if (!fd) return nullptr;
         if (fd->body && checked_.count(fd)) return fd;
         auto it = byName_.find(fd->name);
         return it == byName_.end() ? nullptr : it->second;
+    }
+    // The type of a global or static ('g:name', as in Walker::varObj).
+    TypePtr globalType(const std::string &root) const {
+        auto it = globals_.find(root);
+        return it == globals_.end() ? nullptr : it->second;
+    }
+    static std::string globalRoot(const VarDecl *vd) {
+        return "g:" + vd->name + (vd->isGlobal ? "" : "@" + ptrKey(vd));
     }
     const Summary *summaryOf(FunctionDecl *fd) const {
         auto it = sums_.find(fd);
@@ -606,6 +634,7 @@ private:
     std::set<const FunctionDecl *> checked_;
     std::unordered_map<FunctionDecl *, Summary> sums_;
     std::unordered_map<FunctionDecl *, int> scc_;
+    std::unordered_map<std::string, TypePtr> globals_;
 };
 
 bool Walker::mustDrop(const TypePtr &t) const { return drv_.sema.isMustDrop(t); }
@@ -729,7 +758,7 @@ int Walker::intern(const std::string &key, const ObjInfo &info) {
 
 int Walker::varObj(const VarDecl *vd) {
     if (vd->isGlobal || vd->isStatic) {
-        std::string root = "g:" + vd->name + (vd->isGlobal ? "" : "@" + ptrKey(vd));
+        std::string root = FlowDriver::globalRoot(vd);
         ObjInfo oi = objInfo(OK::Global);
         oi.ep = root;
         return intern("G" + root, oi);
@@ -1289,7 +1318,7 @@ VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Ex
         return opaqueResult(*site, ty).v;
     const ReferenceType *rt = refOf(ty);
     bool saved = recordUses_;
-    recordUses_ = rt != nullptr;
+    recordUses_ = rt != nullptr || isSliceTy(ty);
     VSet out;
     for (auto &c : cells) vsUnion(out, lookup(cur_, c.obj, c.path, rt));
     recordUses_ = saved;
@@ -1300,13 +1329,23 @@ VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Ex
 void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string &name) {
     if (quiet_ || unsafe_ || !cur_.live) return;
     const ReferenceType *rt = refOf(e.type);
-    if (!rt) return;
+    bool slice = !rt && isSliceTy(e.type);
+    if (!rt && !slice) return;
     uint8_t b = vsBits(v);
     if (!b) return;
+    if (b & kScope) {
+        if (rt && drv_.hadErrors) return;
+        std::string var = "a local variable";
+        for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
+        report(e.loc, "use of " + (form == 0 ? "'" + name + "'" : std::string("a value read through ") +
+                          (form == 1 ? "a struct field/array element" : "a reference")) +
+                          " (a " + (slice ? "slice of " : "reference to ") + var + ") after " + var + " went out of scope");
+        return;
+    }
     bool heapCause = (b & (kFreed | kMoved)) != 0;
     std::string region;
     if (!heapCause) {
-        if (rt->region == Region::Arena) region = rt->arenaName;
+        if (rt && rt->region == Region::Arena) region = rt->arenaName;
         for (auto &x : v)
             if (region.empty() && (x.bits & kReset)) region = objs_[canonBase(x.obj)].region;
     }
@@ -1315,6 +1354,12 @@ void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string
         : "arena_reset<" + region + ">(), arena_destroy<" + region + ">(), or arena_free_to<" +
               region + ">() invalidated it";
     std::string what;
+    if (slice) {
+        report(e.loc, "use of " + (form == 0 ? "'" + name + "' (a slice of " : std::string("a slice read through ") +
+                          (form == 1 ? "a struct field/array element" : "a reference") + " (of ") +
+                          (heapCause ? std::string("a &heap allocation") : "arena<" + region + ">") + ") after " + after);
+        return;
+    }
     if (form == 0) {
         if (heapCause && rt->region == Region::Heap) what = "'" + name + "' (&heap reference)";
         else if (!heapCause && rt->region == Region::Arena) what = "'" + name + "' (&arena<" + region + "> reference)";
@@ -1508,8 +1553,7 @@ EV Walker::rval(Expr &e) {
         ownUse(cells, e.loc, false);
         if (isAgg(e.type)) { r.agg = true; r.cells = cells; return r; }
         r.v = load(cells, e.type);
-        checkLoad(e, r.v, 0, id.name);
-        ownCheckVal(e, r.v);
+        if (!ownCheckVal(e, r.v) || !isSliceTy(e.type)) checkLoad(e, r.v, 0, id.name);
         return r;
     }
     case ExprKind::Member: case ExprKind::Arrow: case ExprKind::Subscript: case ExprKind::Deref: {
@@ -1526,8 +1570,7 @@ EV Walker::rval(Expr &e) {
         ownUse(cells, e.loc, false);
         if (isAgg(e.type)) { r.agg = true; r.cells = cells; return r; }
         r.v = load(cells, e.type, &e);
-        checkLoad(e, r.v, e.kind == ExprKind::Deref ? 2 : 1, "");
-        ownCheckVal(e, r.v);
+        if (!ownCheckVal(e, r.v) || !isSliceTy(e.type)) checkLoad(e, r.v, e.kind == ExprKind::Deref ? 2 : 1, "");
         return r;
     }
     case ExprKind::AddrOf: {
@@ -1716,9 +1759,16 @@ EV Walker::rval(Expr &e) {
         auto &se = static_cast<SliceExpr &>(e);
         TypePtr bt = stripNewtype(se.base->type);
         if (bt && bt->kind == TypeKind::Array) {
-            for (auto &c : lval(*se.base)) vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), 0);
+            for (auto &c : lval(*se.base)) vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), c.bits);
         } else {
-            r.v = rval(*se.base).v;
+            VSet v = rval(*se.base).v;
+            bool slice = bt && bt->kind == TypeKind::Slice;
+            const ReferenceType *rt = refOf(bt);
+            bool array = rt && stripNewtype(rt->base) && stripNewtype(rt->base)->kind == TypeKind::Array;
+            // Part of a buffer reached through a pointer or a reference: like
+            // '&buf[i]', it dangles once the buffer is freed or moved.
+            for (auto &x : v)
+                vsAdd(r.v, slice ? x.obj : array ? viewObj(x.obj, "[*]") : elemView(x.obj), x.bits);
         }
         if (se.start) rval(*se.start);
         if (se.end) rval(*se.end);
@@ -1742,7 +1792,7 @@ EV Walker::rval(Expr &e) {
         for (auto &arm : me.arms) {
             cur_ = base;
             size_t nb = binds_.size();
-            frames_.push_back({nullptr, {}, {}, /*joins=*/false});
+            pushFrame(nullptr, /*joins=*/false);
             for (auto &p : arm.patterns) {
                 bindPattern(p, subj, me.subject->type);
                 if (moving) ownBind(p, me.subject->loc);
@@ -1757,7 +1807,7 @@ EV Walker::rval(Expr &e) {
                 }
             }
             ownExitFrame(frames_.back(), arm.value ? arm.value->loc : e.loc, "at the end of its match arm");
-            frames_.pop_back();
+            popFrame();
             binds_.resize(nb);
             acc = join(acc, cur_);
         }
@@ -1881,21 +1931,28 @@ static bool isNoReturnCallee(const FunctionDecl *fd) {
     return false;
 }
 
-// See evalCall: does a method's reference result default to borrowing
+// See evalCall: does a method's reference or slice result default to borrowing
 // from its receiver (p0)?
-static bool elidesToSelf(const FunctionDecl &fd, const Summary &s) {
+static bool elidesToSelf(const FunctionDecl &fd, const Summary *sp) {
     TypePtr rt = fd.returnType;
     while (rt && rt->kind == TypeKind::Optional) rt = static_cast<OptionalType &>(*rt).inner;
-    if (!rt || rt->kind != TypeKind::Reference) return false;
-    auto &ref = static_cast<ReferenceType &>(*rt);
-    if (ref.region != Region::Extern && ref.region != Region::Unknown) return false;
-    if (ref.base && ref.base->kind == TypeKind::Function) return false;
+    if (!rt || (rt->kind != TypeKind::Reference && rt->kind != TypeKind::Slice)) return false;
+    if (rt->kind == TypeKind::Reference) {
+        auto &ref = static_cast<ReferenceType &>(*rt);
+        if (ref.region != Region::Extern && ref.region != Region::Unknown) return false;
+        if (ref.base && ref.base->kind == TypeKind::Function) return false;
+    }
     for (size_t i = 1; i < fd.params.size(); ++i) {
         TypePtr pt = fd.params[i].type;
         while (pt && pt->kind == TypeKind::Optional) pt = static_cast<OptionalType &>(*pt).inner;
         if (pt && (pt->kind == TypeKind::Reference || pt->kind == TypeKind::Pointer || pt->kind == TypeKind::Slice))
             return false;
     }
+    // No body here: the signature is all there is. A const method can't
+    // hand out a mutable reference into itself, so that one is taken to be
+    // new memory.
+    if (!sp) return rt->kind == TypeKind::Slice || !fd.isConstMethod || !static_cast<ReferenceType &>(*rt).mut;
+    const Summary &s = *sp;
     bool any = false;
     auto fresh = [&](const std::vector<Term> &ts) {
         for (auto &t : ts) { if (t.kind != 'F') return false; any = true; }
@@ -1989,8 +2046,8 @@ EV Walker::evalCall(CallExpr &e) {
     if (e.callee && e.callee->kind == ExprKind::Ident) fd = static_cast<IdentExpr &>(*e.callee).resolvedFn;
     // A method on an owned receiver returning a reference into it borrows
     // from it: the callee's summary says its result points into memory
-    // reached from its 'self' (p0). A callee without a body here gives no
-    // such link (its result might be fresh memory).
+    // reached from its 'self' (p0). A callee without a body here is judged by
+    // its signature alone (elision, below).
     bool intoSelf = false;
     if (!callOwners_.empty() && holdsRefs(drv_.sema, e.type)) {
         FunctionDecl *callee = drv_.bodyOf(fd);
@@ -2013,8 +2070,10 @@ EV Walker::evalCall(CallExpr &e) {
             // of raw memory: a container's buffer) and taking no other
             // reference borrows from its receiver. '&heap'/'&static'
             // results claim their own lifetime and are left alone.
-            if (!intoSelf && callee->isMethod && !callee->isStaticMethod && elidesToSelf(*callee, *s))
+            if (!intoSelf && callee->isMethod && !callee->isStaticMethod && elidesToSelf(*callee, s))
                 intoSelf = true;
+        } else if (fd && !callee && fd->isMethod && !fd->isStaticMethod && elidesToSelf(*fd, nullptr)) {
+            intoSelf = true;
         }
     }
     if (intoSelf) {
@@ -2133,7 +2192,7 @@ EV Walker::evalCallInner(CallExpr &e) {
             bool sync = rt && drv_.sema.threadSafety(rt->base, true, true).empty();
             size_t frame = frames_.size() - 1;
             while (frame > 0 && !frames_[frame].joins) --frame;
-            spawns_[tok] = {e.loc, rt ? rt->mut : true, sync, frame, curPos_};
+            spawns_[tok] = {e.loc, rt ? rt->mut : true, sync, frame, defers_.size(), spawnPos_[&e]};
             spawnTok_[&e] = tok;
             for (auto &x : args[1].v) {
                 int b = canonBase(x.obj);
@@ -2191,8 +2250,53 @@ EV Walker::evalCallInner(CallExpr &e) {
 
     FunctionDecl *callee = drv_.bodyOf(fd);
     const Summary *s = callee ? drv_.summaryOf(callee) : nullptr;
-    if (!s) return opaqueResult(e, e.type);
+    if (!s) {
+        if (!fd) return opaqueResult(e, e.type);
+        // No body here (compiled separately): go by the signature. A call
+        // that may modify an owning value may move its buffer, so what was
+        // borrowed from it is stale; a method's plain reference or slice
+        // result borrows from its receiver.
+        for (size_t i = 0; i < args.size() && i < fd->params.size(); ++i) {
+            const ReferenceType *rt = refOf(fd->params[i].type);
+            if (rt && rt->mut && mustDrop(rt->base)) staleBorrows(args[i].v);
+        }
+        if (fd->isMethod && !fd->isStaticMethod && !args.empty() && !fd->params.empty() &&
+            isBorrowTy(e.type) && elidesToSelf(*fd, nullptr)) {
+            const ReferenceType *rt = refOf(fd->params[0].type);
+            if (rt && mustDrop(rt->base) && !args[0].v.empty()) {
+                for (auto &x : args[0].v) vsAdd(r.v, elemView(x.obj), x.bits);
+                return r;
+            }
+        }
+        return opaqueResult(e, e.type);
+    }
     return applySummary(e, callee, *s, args);
+}
+
+// The values 'v' points to may have been changed by code the checker can't
+// see: element references and slices borrowed from them may dangle.
+void Walker::staleBorrows(const VSet &v) {
+    std::vector<std::pair<int, std::string>> places;
+    for (auto &e : v) {
+        if (isTrusted(e.obj) || isElemView(e.obj)) continue;
+        places.push_back({canonBase(e.obj), objs_[e.obj].kind == OK::View ? objs_[e.obj].prefix : ""});
+    }
+    if (places.empty()) return;
+    auto fix = [&](VSet &vs) {
+        for (auto &x : vs) {
+            if (!isElemView(x.obj)) continue;
+            const std::string &p = objs_[x.obj].prefix;
+            for (auto &pl : places)
+                if (canonBase(x.obj) == pl.first && p.compare(0, pl.second.size(), pl.second) == 0 &&
+                    std::strchr(".[@", p[pl.second.size()]))
+                    x.bits |= kMoved;
+        }
+    };
+    for (auto &om : cur_.mem) {
+        for (auto &kv : om.second.vals) fix(kv.second);
+        fix(om.second.any);
+    }
+    for (auto &d : cur_.deep) fix(d.second.vals);
 }
 
 // A call's fresh objects are named by the call site plus the callee's own
@@ -2593,24 +2697,20 @@ std::string Walker::ownDesc(int obj, const std::string &path) const {
     return n + p;
 }
 
-void Walker::ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name,
-                        const VarDecl *vd) {
+void Walker::ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name) {
     if (!mustDrop(ty)) return;
     OwnVar &ov = ownVars_[obj];
     ov.ty = ty;
     ov.name = name;
     ov.decl = loc;
-    ov.vd = vd;
     std::vector<std::string> leaves;
     ownLeaves(ty, "", leaves);
-    // Still live from an earlier iteration: its scope end kept it for a
-    // defer, which only runs when the function returns.
+    // Still live here: a goto within its block jumped back over it.
     for (auto &l : leaves) {
         auto it = cur_.own.find({obj, l});
         if (it != cur_.own.end() && (it->second & kOLive))
-            reportN(loc, "'" + ownDesc(obj, l) + "' from the previous iteration is still live here: the "
-                         "'defer' that drops it only runs when the function returns, so every iteration "
-                         "but the last leaks it; drop it inside the loop instead",
+            reportN(loc, "'" + ownDesc(obj, l) + "' is still live where a 'goto' jumps back over its "
+                         "declaration, so the value it had leaks; drop it before the goto",
                     {});
     }
     for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
@@ -2863,21 +2963,12 @@ void Walker::ownFlush() {
     pending_.clear();
 }
 
-bool Walker::keptByDefer(int obj) const {
-    auto ov = ownVars_.find(obj);
-    if (ov == ownVars_.end() || !ov->second.vd) return false;
-    for (size_t i = 0; i < defers_.size(); ++i)
-        if (defers_[i].first < curPos_ && deferVars_[i].count(ov->second.vd)) return true;
-    return false;
-}
-
 void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
-    // The block's own scoped threads are joined by now (joinScoped); the
-    // function body's are when it returns, before its locals are gone.
-    if (!isBody(f) && !cur_.lent.empty())
+    // The block's own scoped threads are joined by now (joinScoped).
+    if (!cur_.lent.empty())
         for (int obj : f.locals) lendExit(obj, loc);
+    if (f.s != fn_.body.get() && cur_.live) scopeEnd(f.locals);
     for (int obj : f.objs) {
-        bool keep = keptByDefer(obj);
         bool haveLive = false, haveMixed = false;
         std::string live, mixed;
         for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj; ++it) {
@@ -2885,7 +2976,7 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
             if (it->second & kOGone) { if (!haveMixed) { haveMixed = true; mixed = it->first.second; } }
             else if (!haveLive) { haveLive = true; live = it->first.second; }
         }
-        if (!keep && cur_.live && (haveLive || haveMixed)) {
+        if (cur_.live && (haveLive || haveMixed)) {
             auto &ov = ownVars_[obj];
             bool isMixed = !haveLive;
             std::string path = isMixed ? mixed : live;
@@ -2900,25 +2991,32 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
                       ": drop it, or move it somewhere that owns it";
             reportN(loc, msg, {{ov.decl, "'" + ov.name + "' declared here"}});
         }
-        if (!keep)
-            for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
-                it = cur_.own.erase(it);
+        for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
+            it = cur_.own.erase(it);
     }
 }
 
 void Walker::ownExitAbove(size_t depth, SourceLocation loc, const char *how) {
-    joinScoped(depth);
-    for (size_t i = frames_.size(); i-- > depth;) ownExitFrame(frames_[i], loc, how);
+    size_t to = defers_.size();
+    for (size_t i = frames_.size(); i-- > depth && cur_.live;) {
+        runDefers(frames_[i].defers, to, false);
+        to = frames_[i].defers;
+        joinScoped(i);
+        ownExitFrame(frames_[i], loc, how);
+    }
 }
 
-void Walker::ownExitForGoto(const std::string &label, SourceLocation loc) {
-    auto it = labelScopes_.find(label);
+void Walker::ownExitForGoto(const GotoStmt &gs) {
+    auto it = labelScopes_.find(gs.label);
     if (it == labelScopes_.end()) return;
     size_t depth = frames_.size();
     while (depth > 0 && !(frames_[depth - 1].s && it->second.count(frames_[depth - 1].s))) --depth;
-    joinScoped(depth, labelPos_[label]);   // also those it jumps back over
-    for (size_t i = frames_.size(); i-- > depth;)
-        ownExitFrame(frames_[i], loc, "when 'goto' leaves its scope");
+    size_t to = depth < frames_.size() ? frames_[depth].defers : defers_.size();
+    ownExitAbove(depth, gs.loc, "when 'goto' leaves its scope");
+    // Jumping back over a defer or a spawn_scoped in the label's own block
+    // runs or joins it too.
+    if (cur_.live) runDefers((size_t)gs.deferDepth, to, false);
+    joinScoped(depth, labelPos_[gs.label]);
 }
 
 std::string Walker::danglingIn(const VSet &v) const {
@@ -2929,7 +3027,7 @@ std::string Walker::danglingIn(const VSet &v) const {
         for (auto &k : t->second) {
             // Pointing straight into the owner: its own use check reports it.
             bool direct = false;
-            for (auto &x : v) if (canonBase(x.obj) == k.first) direct = true;
+            for (auto &x : v) if (canonBase(x.obj) == k.first && !isElemView(x.obj)) direct = true;
             if (direct) continue;
             auto o = cur_.own.find(k);
             if (o == cur_.own.end() || (o->second & kOGone)) {
@@ -2942,13 +3040,14 @@ std::string Walker::danglingIn(const VSet &v) const {
     return "";
 }
 
-void Walker::ownCheckVal(const Expr &e, const VSet &v) {
-    if (quiet_ || unsafe_ || !cur_.live || cur_.tok.empty()) return;
+bool Walker::ownCheckVal(const Expr &e, const VSet &v) {
+    if (quiet_ || unsafe_ || !cur_.live || cur_.tok.empty()) return false;
     std::string why = danglingIn(v);
-    if (!why.empty())
-        reportN(e.loc, "use of a reference borrowed from " + why.substr(0, why.find('\'', 1) + 1) + " after " +
-                           why + " (it points into that value)",
-                {});
+    if (why.empty()) return false;
+    reportN(e.loc, "use of a reference borrowed from " + why.substr(0, why.find('\'', 1) + 1) + " after " +
+                       why + " (it points into that value)",
+            {});
+    return true;
 }
 
 void Walker::ownCheckObjTokens(int obj, SourceLocation loc) {
@@ -2972,17 +3071,13 @@ int Walker::ownToken(const Expr &site, const std::vector<OwnKey> &owners) {
 // At each return (after the defers ran): every owned slot still in scope
 // must be gone.
 void Walker::ownEndFunction() {
-    // Every owned slot left, including ones a 'defer' was expected to drop.
     Frame all{nullptr, {}, {}};
     for (auto &kv : cur_.own) {
         auto ov = ownVars_.find(kv.first.first);
         if (ov == ownVars_.end() || ov->second.pseudo) continue;
         if (all.objs.empty() || all.objs.back() != kv.first.first) all.objs.push_back(kv.first.first);
     }
-    int saved = curPos_;
-    curPos_ = -1;   // no defer is pending any more
     ownExitFrame(all, endLoc_, "when the function returns");
-    curPos_ = saved;
 }
 
 
@@ -3012,9 +3107,121 @@ bool Walker::ownMatchSubject(Expr *subject, const EV &subj, const std::vector<co
 
 void Walker::ownBind(const MatchPattern &p, SourceLocation loc) {
     if (p.bindName.empty() || !p.payloadType || !mustDrop(p.payloadType) || binds_.empty()) return;
-    ownDeclare(binds_.back().second, p.payloadType, true, loc, p.bindName, nullptr);
+    ownDeclare(binds_.back().second, p.payloadType, true, loc, p.bindName);
 }
 
+
+// ── References and slices to locals ─────────────────────────────────────────
+// The locals of a block that just ended: every pointer to one of them left
+// behind in the state is dangling now (kScope, reported when it is read).
+void Walker::scopeEnd(const std::vector<int> &locals) {
+    if (locals.empty()) return;
+    std::set<int> gone(locals.begin(), locals.end());
+    auto fix = [&](VSet &v) { for (auto &e : v) if (gone.count(canonBase(e.obj))) e.bits |= kScope; };
+    for (auto &om : cur_.mem) {
+        for (auto &kv : om.second.vals) fix(kv.second);
+        fix(om.second.any);
+    }
+    for (auto &d : cur_.deep) fix(d.second.vals);
+}
+
+// The types a cell path can lead to from a value of type 't0' ('.|', a
+// union, leads to every member's), and '*' to what a pointer points to.
+static std::vector<TypePtr> typesAt(const TypePtr &t0, const std::string &path) {
+    std::vector<TypePtr> cur{t0};
+    for (size_t i = 0; i < path.size() && !cur.empty();) {
+        size_t j = i + 1;
+        if (path[i] == '[') j = std::min(path.find(']', i), path.size() - 1) + 1;
+        else if (path[i] == '.') while (j < path.size() && !std::strchr(".[*~@", path[j])) ++j;
+        std::string sel = path.substr(i, j - i);
+        std::vector<TypePtr> next;
+        for (auto &c : cur) {
+            TypePtr t = stripNewtype(c);
+            while (t && t->kind == TypeKind::Optional) t = stripNewtype(static_cast<OptionalType &>(*t).inner);
+            if (!t) continue;
+            if (sel == "@") next.push_back(t);
+            else if (sel == "*") {
+                if (t->kind == TypeKind::Reference) next.push_back(static_cast<ReferenceType &>(*t).base);
+                else if (t->kind == TypeKind::Pointer) next.push_back(static_cast<PointerType &>(*t).base);
+                else if (t->kind == TypeKind::Slice) next.push_back(static_cast<SliceType &>(*t).element);
+            } else if (sel[0] == '[') {
+                next.push_back(t->kind == TypeKind::Array ? static_cast<ArrayType &>(*t).element : t);
+            } else if (sel[0] == '.') {
+                std::string f = sel.substr(1);
+                if (t->kind == TypeKind::Tuple) {
+                    auto &tt = static_cast<TupleType &>(*t);
+                    size_t k = f.empty() || !isdigit((unsigned char)f[0]) ? tt.elementTypes.size() : std::stoul(f);
+                    if (k < tt.elementTypes.size()) next.push_back(tt.elementTypes[k]);
+                } else if (t->kind == TypeKind::Struct) {
+                    for (auto &fd : static_cast<StructType &>(*t).fields)
+                        if (f == "|" || fd.name == f || (fd.name.empty() && f == "#" + std::to_string(fd.index)))
+                            next.push_back(fd.type);
+                }
+            }
+        }
+        cur = std::move(next);
+        i = j;
+    }
+    return cur;
+}
+
+// At a return: a reference or slice to a local (or a by-value parameter, or
+// a temporary) in the returned value, or left in memory the caller can see,
+// points to storage that ends here.
+void Walker::escapeCheck(SourceLocation loc) {
+    if (quiet_ || unsafe_ || !cur_.live) return;
+    std::set<std::pair<int, int>> seen;    // (object scanned, root)
+    std::set<int> reported;
+    // Cells of 'obj', whose contents have type 'ty'.
+    std::function<void(int, const TypePtr &, int, int)> scan = [&](int obj, const TypePtr &ty, int root, int depth) {
+        if (!ty || depth > 8 || !seen.insert({obj, root}).second) return;
+        auto it = cur_.mem.find(obj);
+        if (it == cur_.mem.end()) return;
+        auto value = [&](const VEnt &e, const TypePtr &t) {
+            if (!isBorrowTy(t) || (drv_.hadErrors && refOf(t))) return;
+            int b = canonBase(e.obj);
+            const ObjInfo &oi = objs_[b];
+            if (oi.kind == OK::Local || oi.kind == OK::Temp) {
+                if (!reported.insert(b).second) return;
+                std::string what = std::string("a ") + (isSliceTy(t) ? "slice of " : "reference to ") + objName(b);
+                if (root == retObj_)
+                    reportN(loc, "cannot return " + what + ", whose storage ends when this function returns", {});
+                else
+                    reportN(loc, what + " is still stored " +
+                                     (objs_[root].kind == OK::Global ? "in a global or static variable"
+                                                                     : "in memory the caller can see") +
+                                     " when this function returns, but the storage of " + objName(b) + " ends here",
+                            {});
+                return;
+            }
+            if (oi.kind == OK::Alloc && !(e.bits & (kFreed | kReset)))
+                for (auto &pt : typesAt(t, "*")) scan(b, pt, root, depth + 1);
+        };
+        for (auto &kv : it->second.vals)
+            for (auto &t : typesAt(ty, kv.first))
+                for (auto &e : kv.second) value(e, t);
+    };
+    scan(retObj_, fn_.returnType, retObj_, 0);
+    std::vector<int> roots;
+    for (auto &om : cur_.mem) roots.push_back(om.first);
+    for (int o : roots) {
+        const ObjInfo &oi = objs_[o];
+        if (oi.kind == OK::Global) {
+            scan(o, drv_.globalType(oi.ep), o, 0);
+        } else if (oi.kind == OK::Ext && !oi.collapsed && epRooted(oi.ep)) {
+            size_t i = oi.ep.find_first_of(".[*~", 1);
+            std::string rest = i == std::string::npos ? "" : oi.ep.substr(i);
+            std::string rootName = oi.ep.substr(0, i);
+            TypePtr rt;
+            if (rootName[0] == 'g') rt = drv_.globalType(rootName);
+            else {
+                size_t k = std::stoul(rootName.substr(1));
+                if (k < fn_.params.size()) rt = fn_.params[k].type;
+            }
+            for (auto &t : typesAt(rt, rest + "*")) scan(o, t, o, 0);
+        }
+    }
+}
 
 // ── Scoped threads ──────────────────────────────────────────────────────────
 // spawn_scoped(f, &x) lends x to the new thread until join(h), or until
@@ -3076,10 +3283,14 @@ void Walker::joinHandle(const Expr &h, SourceLocation loc) {
 // (as are, for a goto, those started after 'afterPos'), and what was lent to
 // them is back.
 void Walker::joinScoped(size_t frame, int afterPos) {
+    threadsJoined([&](const SpawnInfo &sp) { return sp.frame >= frame || sp.pos > afterPos; });
+}
+
+template <class Pred> void Walker::threadsJoined(Pred which) {
     auto done = [&](int t) {
         if (t < 0 || t == kNotScoped) return false;
         auto sp = spawns_.find(t);
-        return sp != spawns_.end() && (sp->second.frame >= frame || sp->second.pos > afterPos);
+        return sp != spawns_.end() && which(sp->second);
     };
     for (auto it = cur_.lent.begin(); it != cur_.lent.end();) {
         auto &v = it->second;
@@ -3096,6 +3307,9 @@ void Walker::joinScoped(size_t frame, int afterPos) {
 }
 
 std::string Walker::objName(int obj) const {
+    int p = objs_[obj].param;
+    if (p >= 0 && p < (int)fn_.params.size()) return "parameter '" + fn_.params[p].name + "'";
+    if (objs_[obj].kind == OK::Temp) return "a temporary";
     auto l = locals_.find(obj);
     if (l != locals_.end()) return "'" + l->second.name + "'";
     auto o = ownVars_.find(obj);
@@ -3150,23 +3364,34 @@ void Walker::jumpTo(bool isBreak, const std::string &label, SourceLocation loc) 
     }
 }
 
+// Runs the pending defers [from, to), newest first; they stay registered
+// for the other ways out of their blocks (see popFrame).
+void Walker::runDefers(size_t from, size_t to, bool isError) {
+    to = std::min(to, defers_.size());   // a jump out of a defer (an error) finds fewer
+    if (from >= to) return;
+    auto pending = defers_;
+    int savedUnsafe = unsafe_;
+    ++inDefer_;
+    for (size_t i = to; i-- > from && cur_.live;) {
+        threadsJoined([&](const SpawnInfo &sp) { return sp.defers > i; });   // newer than the defer
+        if (pending[i].ds->isErrDefer && !isError) continue;
+        defers_.resize(i);   // its body sees only the ones before it
+        unsafe_ = pending[i].unsafe;
+        if (pending[i].ds->body) stmt(*pending[i].ds->body);
+        defers_ = pending;
+    }
+    --inDefer_;
+    unsafe_ = savedUnsafe;
+    ownFlush();
+}
+
 void Walker::doReturn(bool isError) {
     if (inDefer_) { cur_.live = false; return; }
     ownFlush();
     State saved = cur_;
-    ++inDefer_;
-    for (size_t i = defers_.size(); i-- > 0;) {
-        if (defers_[i].first >= curPos_) continue;
-        const DeferStmt *ds = defers_[i].second;
-        joinScoped(SIZE_MAX, defers_[i].first);   // the threads started after it are joined before it runs
-        if (ds->isErrDefer && !isError) continue;
-        int savedPos = curPos_;
-        if (ds->body) stmt(*ds->body);
-        curPos_ = savedPos;
-    }
-    --inDefer_;
-    joinScoped(0);   // CodeGen joins every scoped thread on the way out
-    if (cur_.live) { ownFlush(); ownEndFunction(); }
+    runDefers(0, defers_.size(), isError);
+    joinScoped(0);
+    if (cur_.live) { ownFlush(); escapeCheck(endLoc_); ownEndFunction(); }
     cur_.handles.clear();
     exit_ = join(exit_, cur_);
     cur_ = std::move(saved);
@@ -3176,10 +3401,10 @@ void Walker::doReturn(bool isError) {
 // A loop's body is a block of its own, braces or not (CodeGen's genLoopBody).
 void Walker::loopBody(Stmt *body) {
     if (!body || body->kind == StmtKind::Compound) { if (body) stmt(*body); return; }
-    frames_.push_back({body, {}, {}});
+    pushFrame(body);
     stmt(*body);
     if (cur_.live) joinScoped(frames_.size() - 1);
-    frames_.pop_back();
+    popFrame();
 }
 
 void Walker::loopOnce(Expr *cond, Stmt *body, Expr *incr, bool doWhile, const std::string &label,
@@ -3239,24 +3464,18 @@ void Walker::loop(const Stmt &s, Expr *cond, Stmt *body, Expr *incr, bool doWhil
 
 void Walker::stmt(Stmt &s) {
     if (s.kind != StmtKind::Compound) { ownFlush(); dropTemps(cur_); }
-    int savedPos = curPos_;
-    auto po = order_.find(&s);
-    if (po != order_.end()) curPos_ = po->second;
     switch (s.kind) {
     case StmtKind::Compound: {
         auto &cs = static_cast<CompoundStmt &>(s);
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         for (auto &c : cs.body) if (c) stmt(*c);
         if (cur_.live) {
             ownFlush();
-            int saved = curPos_;
-            auto be = blockEnd_.find(&s);
-            if (be != blockEnd_.end()) curPos_ = be->second + 1;
-            if (!isBody(frames_.back())) joinScoped(frames_.size() - 1);
-            ownExitFrame(frames_.back(), cs.endLoc, "at the end of its scope");
-            curPos_ = saved;
+            runDefers(frames_.back().defers, defers_.size(), false);
+            joinScoped(frames_.size() - 1);
+            if (cur_.live) ownExitFrame(frames_.back(), cs.endLoc, "at the end of its scope");
         }
-        frames_.pop_back();
+        popFrame();
         break;
     }
     case StmtKind::Expr: {
@@ -3298,12 +3517,12 @@ void Walker::stmt(Stmt &s) {
     }
     case StmtKind::For: {
         auto &fs = static_cast<ForStmt &>(s);
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         if (fs.init) stmt(*fs.init);
         loop(s, fs.cond.get(), fs.body.get(), fs.incr.get(), false, fs.label);
         if (cur_.live) joinScoped(frames_.size() - 1);
         if (cur_.live) ownExitFrame(frames_.back(), fs.body ? fs.body->loc : s.loc, "after its loop");
-        frames_.pop_back();
+        popFrame();
         break;
     }
     case StmtKind::Return: {
@@ -3334,7 +3553,7 @@ void Walker::stmt(Stmt &s) {
         auto &gs = static_cast<GotoStmt &>(s);
         if (cur_.live) {
             ownFlush();
-            ownExitForGoto(gs.label, gs.loc);
+            ownExitForGoto(gs);
             labels_[gs.label] = join(labels_[gs.label], cur_);
             cur_.live = false;
         }
@@ -3354,7 +3573,7 @@ void Walker::stmt(Stmt &s) {
         if (objs_[o].kind == OK::Global) break;   // a static local's initializer is a constant
         clearSubtree(o, "");
         if (vs.init) writeInit({{o, ""}}, *vs.init, vs.resolvedType);
-        if (cur_.live) ownDeclare(o, vs.resolvedType, vs.init != nullptr, vs.loc, vs.name, vs.decl);
+        if (cur_.live) ownDeclare(o, vs.resolvedType, vs.init != nullptr, vs.loc, vs.name);
         locals_[o] = {vs.name, vs.loc};
         if (!frames_.empty()) frames_.back().locals.push_back(o);
         if (vs.init) setHandle({{o, ""}}, vs.init.get());
@@ -3369,7 +3588,8 @@ void Walker::stmt(Stmt &s) {
         --unsafe_;
         break;
     case StmtKind::Defer:
-        break;   // registered up front; runs at each return (see doReturn)
+        if (cur_.live || !labelScopes_.empty()) defers_.push_back({static_cast<DeferStmt *>(&s), unsafe_});
+        break;
     case StmtKind::Match: {
         auto &ms = static_cast<MatchStmt &>(s);
         EV subj = cur_.live && ms.subject ? rval(*ms.subject) : EV{};
@@ -3383,7 +3603,7 @@ void Walker::stmt(Stmt &s) {
         for (auto &arm : ms.arms) {
             cur_ = base;
             size_t nb = binds_.size();
-            frames_.push_back({nullptr, {}, {}});
+            pushFrame(nullptr);
             for (auto &p : arm.patterns) {
                 if (p.kind == PatternKind::Wildcard && p.ident.empty()) exhaustive = true;
                 if (p.resolvedTag == 0) sawNone = true;
@@ -3394,7 +3614,7 @@ void Walker::stmt(Stmt &s) {
             if (arm.body) stmt(*arm.body);
             if (cur_.live) joinScoped(frames_.size() - 1);
             if (cur_.live) ownExitFrame(frames_.back(), arm.body ? arm.body->loc : s.loc, "at the end of its match arm");
-            frames_.pop_back();
+            popFrame();
             binds_.resize(nb);
             acc = join(acc, cur_);
         }
@@ -3411,19 +3631,22 @@ void Walker::stmt(Stmt &s) {
         State dispatch = cur_;
         bool hasDefault = false;
         targets_.push_back({"", true, State{}, State{}, frames_.size()});
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         State fall;
         for (auto &c : sw.cases) {
             if (c.isDefault) hasDefault = true;
             cur_ = join(dispatch, fall);
+            size_t mark = defers_.size();
             for (auto &b : c.body) if (b) stmt(*b);
+            if (cur_.live) runDefers(mark, defers_.size(), false);
             if (cur_.live) joinScoped(frames_.size() - 1);   // each case is a block
+            defers_.resize(mark);
             fall = cur_;
         }
         cur_ = fall;
         if (cur_.live) ownExitFrame(frames_.back(), s.loc, "at the end of the switch");
         fall = cur_;
-        frames_.pop_back();
+        popFrame();
         State out = join(fall, targets_.back().brk);
         targets_.pop_back();
         cur_ = hasDefault ? out : join(out, dispatch);
@@ -3442,7 +3665,6 @@ void Walker::stmt(Stmt &s) {
     }
     default: break;
     }
-    curPos_ = savedPos;
 }
 
 void Walker::walkBody() {
@@ -3453,19 +3675,18 @@ void Walker::walkBody() {
     binds_.clear();
     frames_.clear();
     pending_.clear();
-    curPos_ = 0;
+    defers_.clear();
     // The function's own frame: by-value parameters of Drop type are owned
     // here; a destructor's *self is tracked for use after it was dropped.
-    frames_.push_back({fn_.body.get(), {}, {}});
+    pushFrame(fn_.body.get());
     for (size_t i = 0; i < fn_.paramVars.size() && i < fn_.params.size(); ++i) {
         const VarDecl *pv = fn_.paramVars[i];
         if (pv && mustDrop(fn_.params[i].type))
-            ownDeclare(varObj(pv), fn_.params[i].type, true, fn_.params[i].loc, fn_.params[i].name, pv);
+            ownDeclare(varObj(pv), fn_.params[i].type, true, fn_.params[i].loc, fn_.params[i].name);
     }
     if (isDtor_ && selfObj_ >= 0) cur_.own[{selfObj_, ""}] = kOLive;
     stmt(*fn_.body);
     if (cur_.live) {
-        curPos_ = 1 << 30;
         endLoc_ = fn_.body->endLoc;
         doReturn(false);
     }
@@ -3477,21 +3698,13 @@ void Walker::run() {
         if (fn_.paramVars[i]) paramIdx_[fn_.paramVars[i]] = (int)i;
     retObj_ = intern("R", objInfo(OK::Ret));
     trusted_ = trustedObj();
-    // Preorder statement numbering: a return runs exactly the defers
-    // registered textually before it (CodeGen's order).
-    int n = 0;
     bool hasLabels = false;
+    int pos = 0;
     visitStmt(fn_.body.get(), [&](Stmt &s) {
-        order_[&s] = ++n;
-        if (s.kind == StmtKind::Defer) defers_.push_back({n, static_cast<DeferStmt *>(&s)});
-        if (s.kind == StmtKind::Label) hasLabels = true;
-    }, [](Expr &) {});
-    for (auto &kv : order_) {
-        if (kv.first->kind != StmtKind::Compound) continue;
-        int mx = kv.second;
-        visitStmt(const_cast<Stmt *>(kv.first), [&](Stmt &x) { auto o = order_.find(&x); if (o != order_.end()) mx = std::max(mx, o->second); }, [](Expr &) {});
-        blockEnd_[kv.first] = mx;
-    }
+        if (s.kind != StmtKind::Label) return;
+        hasLabels = true;
+        labelPos_[static_cast<LabelStmt &>(s).label] = ++pos;
+    }, [&](Expr &e) { if (e.kind == ExprKind::Call) spawnPos_[&e] = ++pos; });
 
     // Each allocation site's outermost enclosing loop (see foldIteration).
     std::function<void(Stmt *, const Stmt *)> mapLoops = [&](Stmt *st, const Stmt *outer) {
@@ -3516,16 +3729,7 @@ void Walker::run() {
     };
     mapLoops(fn_.body.get(), nullptr);
 
-    // Ownership: what each defer names, each label's enclosing blocks, and
-    // whether this is a destructor (drop() or a 'consume' method).
-    for (auto &d : defers_) {
-        std::set<const VarDecl *> vars;
-        visitStmt(d.second->body.get(), [](Stmt &) {}, [&](Expr &e) {
-            if (e.kind == ExprKind::Ident && static_cast<IdentExpr &>(e).resolved)
-                vars.insert(static_cast<IdentExpr &>(e).resolved);
-        });
-        deferVars_.push_back(std::move(vars));
-    }
+    // Ownership: each label's enclosing blocks, and whether this is a destructor (drop() or a 'consume' method).
     {
         std::vector<const Stmt *> stack;
         std::function<void(Stmt *)> scan;
@@ -3538,7 +3742,6 @@ void Walker::run() {
             if (!st) return;
             bool block = st->kind == StmtKind::Compound || st->kind == StmtKind::For || st->kind == StmtKind::Switch;
             if (block) stack.push_back(st);
-            if (st->kind == StmtKind::Label) labelPos_[static_cast<LabelStmt *>(st)->label] = order_[st];
             if (st->kind == StmtKind::Label)
                 labelScopes_[static_cast<LabelStmt *>(st)->label] = std::set<const Stmt *>(stack.begin(), stack.end());
             switch (st->kind) {
@@ -3732,6 +3935,9 @@ void FlowDriver::run() {
     for (auto *fn : fns_) {
         auto &out = calls[fn];
         visitStmt(fn->body.get(), [](Stmt &) {}, [&](Expr &e) {
+            if (e.kind == ExprKind::Ident)
+                if (auto *vd = static_cast<IdentExpr &>(e).resolved; vd && (vd->isGlobal || vd->isStatic))
+                    globals_.emplace(globalRoot(vd), vd->type);
             FunctionDecl *t = nullptr;
             if (e.kind == ExprKind::Call) {
                 auto &c = static_cast<CallExpr &>(e);
@@ -3803,7 +4009,11 @@ void FlowDriver::run() {
 } // namespace
 
 void Sema::checkMemoryFlow() {
-    FlowDriver(diag_, checkedFns_, *this).run();
+    FlowDriver d(diag_, checkedFns_, *this);
+    d.hadErrors = diag_.hasErrors();
+    d.run();
 }
+
+bool calleeNeverReturns(const FunctionDecl *fd) { return isNoReturnCallee(fd); }
 
 } // namespace safec

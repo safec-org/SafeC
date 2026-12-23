@@ -108,6 +108,11 @@ public:
     // is error-free.
     bool check();
 
+    // What 'safec --lint' prints for 'src' (compiled as 'check' does), and
+    // its exit status.
+    std::string lintOutput(const std::string& src, int& rc);
+    void checkIncludes(std::vector<std::string>& userIncs, std::vector<std::string>& foreignIncs);
+
     // Build and run every file under tests/ as an independent standalone
     // binary linked against the same stdlib/dependencies as the main
     // project (mirrors Rust's integration-test convention: each file in

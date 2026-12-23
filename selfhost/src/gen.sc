@@ -709,6 +709,8 @@ int g_gt_local = 0;
 int g_gt_disp = 0;
 int g_gl_sid[256];
 int g_gl_node[256];
+int g_gl_df[256];          // defers pending at the label
+int g_gl_nd = 0;           // while assigning: defers pending so far
 int g_gl_n = 0;
 int g_gr_node[1024];
 int g_gr_lo[1024];
@@ -723,11 +725,13 @@ void gt_assign(int s) {
     int k = g_node[s].kind;
     int first = g_gl_n + 1;
     if (k == S_LABEL) {
-        if (g_gl_n < 256) { g_gl_sid[g_gl_n] = g_node[s].sid; g_gl_node[g_gl_n] = s; g_gl_n = g_gl_n + 1; }
+        if (g_gl_n < 256) { g_gl_sid[g_gl_n] = g_node[s].sid; g_gl_node[g_gl_n] = s; g_gl_df[g_gl_n] = g_gl_nd; g_gl_n = g_gl_n + 1; }
         gt_assign(g_node[s].a);
     } else if (k == S_BLOCK) {
         int i = 0;
+        int nd = g_gl_nd;
         while (i < g_node[s].nlist) { gt_assign(g_list[g_node[s].list + i]); i = i + 1; }
+        g_gl_nd = nd;
     } else if (k == S_IF) {
         gt_assign(g_node[s].b);
         gt_assign(g_node[s].c);
@@ -741,6 +745,7 @@ void gt_assign(int s) {
         int i = 0;
         while (i < g_node[s].nlist) { gt_assign(g_node[g_list[g_node[s].list + i]].b); i = i + 1; }
     } else {
+        if (k == S_DEFER) { g_gl_nd = g_gl_nd + 1; }
         return;
     }
     if (g_gl_n + 1 > first && g_gr_n < 1024) {
@@ -1028,6 +1033,7 @@ void gen_stmt_inner(int s) {
     if (k == S_LABEL) { gen_stmt(g_node[s].a); return; }
     if (k == S_GOTO) {
         int id = gt_id_of_name(g_node[s].sid);
+        if (id > 0) { run_defers(g_gl_df[id - 1], 0); }
         emit_i32(id); emit(OP_LOCAL_SET); emitu((long)g_gt_local);
         emit_br_to(g_gt_disp);
         return;
@@ -1129,6 +1135,7 @@ void gen_function(int f) {
     g_gt_mode = 0;
     g_gl_n = 0;
     g_gr_n = 0;
+    g_gl_nd = 0;
     gt_assign(g_node[fnode].a);
     if (g_gl_n > 0) {
         g_gt_mode = 1;

@@ -337,6 +337,7 @@ int parse_assign();
 int parse_expr();
 int parse_unary();
 int parse_stmt();
+int parse_match_body();
 int parse_block();
 
 // [N] suffixes (outermost first)
@@ -1273,7 +1274,7 @@ int parse_arm(int is_expr) {
     }
     list_end(mark, arm);
     if (is_expr == 1) { g_node[arm].a = parse_assign(); }
-    else { g_node[arm].a = parse_stmt(); }
+    else { g_node[arm].a = parse_match_body(); }
     return arm;
 }
 
@@ -1480,6 +1481,28 @@ int parse_expr_stmt() {
     return n;
 }
 
+// What 'if (...)', 'else', a loop's head or 'defer' applies to. A declaration
+// there would be visible, and unset, after it; a defer would run right away.
+int parse_body() {
+    int b = parse_stmt();
+    if (g_node[b].kind == S_VAR || g_node[b].kind == S_MULTI) {
+        perr("a declaration can't be the whole body of a statement; put it in '{ }'");
+    }
+    if (g_node[b].kind == S_DEFER) {
+        perr("a 'defer' can't be the whole body of a statement: it would run right away; put the condition inside it");
+    }
+    return b;
+}
+
+// A match arm's statement (a declaration there ends with the arm).
+int parse_match_body() {
+    int b = parse_stmt();
+    if (g_node[b].kind == S_DEFER) {
+        perr("a 'defer' can't be the whole body of a statement: it would run right away; put the condition inside it");
+    }
+    return b;
+}
+
 int parse_loop(int label) {
     int t = g_p;
     int k = cur();
@@ -1489,7 +1512,7 @@ int parse_loop(int label) {
         expect_kind(T_LPAREN);
         g_node[n].a = parse_expr();
         expect_kind(T_RPAREN);
-        g_node[n].b = parse_stmt();
+        g_node[n].b = parse_body();
         g_node[n].sid = label;
         return n;
     }
@@ -1505,7 +1528,7 @@ int parse_loop(int label) {
     expect_kind(T_SEMI);
     if (cur() != T_RPAREN) { g_node[n].c = parse_expr(); }
     expect_kind(T_RPAREN);
-    g_node[n].d = parse_stmt();
+    g_node[n].d = parse_body();
     return n;
 }
 
@@ -1558,15 +1581,20 @@ int parse_stmt() {
         g_node[n].a = parse_expr();
         if (kind == S_IFCONST) { expect_msg(T_RPAREN, "expected ')' after if const condition"); }
         else { expect_msg(T_RPAREN, "expected ')' after if condition"); }
-        g_node[n].b = parse_stmt();
-        if (accept(K_ELSE) == 1) { g_node[n].c = parse_stmt(); }
+        if (kind == S_IFCONST) {
+            g_node[n].b = parse_match_body();
+            if (accept(K_ELSE) == 1) { g_node[n].c = parse_match_body(); }
+            return n;
+        }
+        g_node[n].b = parse_body();
+        if (accept(K_ELSE) == 1) { g_node[n].c = parse_body(); }
         return n;
     }
     if (k == K_WHILE || k == K_FOR) { return parse_loop(0); }
     if (k == K_DO) {
         advance();
         int n = new_node(S_DO, t);
-        g_node[n].b = parse_stmt();
+        g_node[n].b = parse_body();
         expect_msg(K_WHILE, "expected 'while' after do-body");
         expect_kind(T_LPAREN);
         g_node[n].a = parse_expr();
@@ -1585,7 +1613,7 @@ int parse_stmt() {
         advance();
         int n = new_node(S_DEFER, t);
         if (k == K_ERRDEFER) { g_node[n].flags = NF_ERR; }
-        g_node[n].a = parse_stmt();
+        g_node[n].a = parse_body();
         return n;
     }
     if (k == K_MATCH) { return parse_match_stmt(); }

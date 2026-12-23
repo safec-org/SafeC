@@ -92,7 +92,7 @@ struct Gan {
 
     // One generator step after cfg.nCritic discriminator steps on 'real'
     // ([m, dataDim]); 'labels' (m class indices) for a conditional GAN, else null.
-    struct GanLosses train_step(const &FloatTensor real, ?&FloatTensor labels);
+    struct GanLosses train_step(&FloatTensor real, ?&FloatTensor labels);
     // Epochs over a dataset in shuffled batches (labels taken from the dataset
     // when the GAN is conditional). Returns the last step's losses.
     struct GanLosses train(const &Dataset data, unsigned long epochs, unsigned long batchSize);
@@ -100,7 +100,7 @@ struct Gan {
     // frees); 'labels' as above.
     &FloatTensor sample(unsigned long n, ?&FloatTensor labels);
     // D's raw score for rows (higher = more real).
-    &FloatTensor score(const &FloatTensor x, ?&FloatTensor labels);
+    &FloatTensor score(&FloatTensor x, ?&FloatTensor labels);
     // Parameterized (module.h): G's and D's parameters; the state adds the
     // averaged generator (and a Dcgan's buffers).
     void collect_params(&Vec<&FloatTensor> out) const;
@@ -119,7 +119,7 @@ struct GanLosses {
 // What a trainable GAN offers (Gan and Dcgan; CpuGanTrainer is generic over
 // it): its two training entry points, its tensors and sampling.
 trait GanModel : Parameterized + Generative {
-    struct GanLosses train_step(const &FloatTensor real, ?&FloatTensor labels);
+    struct GanLosses train_step(&FloatTensor real, ?&FloatTensor labels);
     struct GanLosses train(const &Dataset data, unsigned long epochs, unsigned long batchSize);
 }
 
@@ -168,10 +168,10 @@ struct Dcgan {
     unsigned long steps;
 
     // 'labels' (m class indices) for a conditional DCGAN, else null -- as for Gan.
-    struct GanLosses train_step(const &FloatTensor real, ?&FloatTensor labels);
+    struct GanLosses train_step(&FloatTensor real, ?&FloatTensor labels);
     struct GanLosses train(const &Dataset data, unsigned long epochs, unsigned long batchSize);
     &FloatTensor sample(unsigned long n, ?&FloatTensor labels);   // heap tensor, caller frees
-    &FloatTensor score(const &FloatTensor x, ?&FloatTensor labels);
+    &FloatTensor score(&FloatTensor x, ?&FloatTensor labels);
     // Parameterized (module.h): G's and D's parameters; the state adds the
     // averaged generator (and a Dcgan's buffers).
     void collect_params(&Vec<&FloatTensor> out) const;
@@ -182,6 +182,6 @@ struct Dcgan {
     static struct Dcgan new(struct ConvNet gen, struct ConvNet disc, const &GanConfig cfg);
 };
 // Internal (exposed for tests): gan_gradient_penalty_ for a Dcgan's critic.
-&FloatTensor dcgan_gradient_penalty_(&Dcgan g, const &FloatTensor xh, ?&FloatTensor labels, &float value);
+&FloatTensor dcgan_gradient_penalty_(&Dcgan g, &FloatTensor xh, ?&FloatTensor labels, &float value);
 
 } // namespace std

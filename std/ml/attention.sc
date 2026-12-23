@@ -318,7 +318,7 @@ static &FloatTensor attn_linear_graph_(const &FloatTensor Q, const &FloatTensor 
     return out;
 }
 
-&FloatTensor linear_attention_forward(const &FloatTensor Q, const &FloatTensor K, const &FloatTensor V) {
+&FloatTensor linear_attention_forward(&FloatTensor Q, &FloatTensor K, const &FloatTensor V) {
     if (attn_grad_(Q, K, V) || !attn_on_cpu_(Q, K, V)) return attn_linear_graph_(Q, K, V);
     unsafe { tensor_host_raw_((FloatTensor*)Q); tensor_host_raw_((FloatTensor*)K); tensor_host_raw_((FloatTensor*)V); }
     unsigned long seqLen; unsigned long headDim; unsigned long kvLen;

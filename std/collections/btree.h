@@ -81,7 +81,7 @@ void BTree::init() {
 
 generic<V>
 &BTreeNode<V> BTree::node_(unsigned long idx) const {
-    unsafe { return &self.pool[idx - 1UL]; }
+    unsafe { return (&BTreeNode<V>)&self.pool[idx - 1UL]; }   // callers that modify it aren't const
 }
 
 generic<V>

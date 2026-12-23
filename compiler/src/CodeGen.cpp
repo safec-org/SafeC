@@ -1,4 +1,5 @@
 #include "safec/CodeGen.h"
+#include "safec/ConstEval.h"
 #include "safec/AbiLowering.h"
 #include <cstdint>
 #include "llvm/IR/IntrinsicsARM.h"
@@ -384,11 +385,20 @@ llvm::StructType *CodeGen::lowerStructType(const StructType &st) {
     // Fill in fields
     if (st.isDefined) {
         if (st.isTaggedUnion) {
-            // Tagged union layout: { i32 tag, [maxPayloadSize x i8] payload }
-            int payloadSize = st.maxPayloadSize > 0 ? st.maxPayloadSize : 8;
+            // Tagged union layout: { i32 tag, payload }. The payload is an
+            // array of the widest element the variants' alignment allows, so
+            // it is as large and as aligned as the largest variant.
+            uint64_t size = 0, align = 1;
+            for (auto &f : st.fields) {
+                size  = std::max(size, constEvalTypeSize(f.type));
+                align = std::max(align, constEvalTypeAlign(f.type));
+            }
+            auto *i8 = llvm::Type::getInt8Ty(ctx_);
+            llvm::Type *unit = align <= 8 ? (llvm::Type *)llvm::Type::getIntNTy(ctx_, (unsigned)align * 8)
+                                          : (llvm::Type *)llvm::FixedVectorType::get(i8, (unsigned)align);
             std::vector<llvm::Type *> body = {
                 llvm::Type::getInt32Ty(ctx_),
-                llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), payloadSize)
+                llvm::ArrayType::get(unit, (size + align - 1) / align)
             };
             llvmSt->setBody(body, false);
         } else {
@@ -788,6 +798,15 @@ llvm::Function *CodeGen::genFunctionProto(FunctionDecl &fn) {
     // undefined reference that resolves to null when nothing defines it.
     if (fn.isWeak && !fn.isStatic)
         llvmFn->setLinkage(fn.body ? llvm::Function::WeakAnyLinkage : llvm::Function::ExternalWeakLinkage);
+    // COFF has no weak definitions: LLVM emits an undefined symbol with a
+    // default, and link.exe rejects two objects whose defaults differ. An
+    // 'inline' one, which several units define, goes in a COMDAT instead: the
+    // linker keeps the first.
+    if (fn.isWeak && fn.isInline && fn.body && !fn.isStatic) {
+        llvm::Triple t(mod_->getTargetTriple().empty()
+            ? llvm::Triple(llvm::sys::getDefaultTargetTriple()) : mod_->getTargetTriple());
+        if (t.isOSBinFormatCOFF()) llvmFn->setComdat(mod_->getOrInsertComdat(fn.name));
+    }
     if (!fn.wasmExportName.empty())   llvmFn->addFnAttr("wasm-export-name", fn.wasmExportName);
     if (!fn.wasmImportModule.empty()) llvmFn->addFnAttr("wasm-import-module", fn.wasmImportModule);
     if (!fn.wasmImportName.empty())   llvmFn->addFnAttr("wasm-import-name", fn.wasmImportName);
@@ -964,14 +983,13 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
         collectGotoLabels(*stmt, env, blocks);
 
     // Generate body
-    // (not genCompound: the joins of the body's own scoped threads run in
-    // order with the defers, below)
+    // (not genCompound: the body's defers and the scoped threads' joins run
+    // together, below)
     genStmtList(fn.body->body, env);
 
-    // Fallthrough to return block if not already terminated
-    // Emit deferred statements before branching (same as genReturn does for explicit return)
+    // Falling off the end returns
     if (!isTerminated(builder_.GetInsertBlock())) {
-        emitDefers(env, /*isErrorPath=*/false);
+        emitDefers(env, {}, DeferExit::Leave);
         builder_.CreateBr(env.returnBB);
     }
 
@@ -989,8 +1007,23 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
 // GLOBAL VARIABLES
 // ─────────────────────────────────────────────────────────────────────────────
 
+// The field a struct initializer's slot (its position in the declaration)
+// names; bit-fields share an LLVM field, so the two indices can differ.
+static const FieldDecl *structInitField(const CompoundInitExpr &ci, int64_t slot) {
+    if (!ci.type || ci.type->kind != TypeKind::Struct) return nullptr;
+    auto &st = static_cast<const StructType &>(*ci.type);
+    return slot >= 0 && slot < (int64_t)st.fields.size() ? &st.fields[(size_t)slot] : nullptr;
+}
+
 llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
     switch (e.kind) {
+    case ExprKind::StringLit:
+        if (!expectedTy->isPointerTy()) return nullptr;
+        return llvm::dyn_cast<llvm::Constant>(genStringLit(static_cast<StringLitExpr &>(e)));
+    case ExprKind::CharLit:
+        return expectedTy->isIntegerTy()
+            ? llvm::ConstantInt::get(expectedTy, (uint64_t)(int64_t)static_cast<CharLitExpr &>(e).value, true)
+            : nullptr;
     case ExprKind::IntLit: {
         int64_t v = static_cast<IntLitExpr &>(e).value;
         if (expectedTy->isIntegerTy())      return llvm::ConstantInt::get(expectedTy, (uint64_t)v, true);
@@ -1013,6 +1046,15 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
             : nullptr;
     case ExprKind::Unary: {
         auto &ue = static_cast<UnaryExpr &>(e);
+        if (ue.op == UnaryOp::Not || ue.op == UnaryOp::BitNot) {
+            if (!expectedTy->isIntegerTy()) return nullptr;
+            auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                evalConstInit(*ue.operand, llvm::Type::getInt64Ty(ctx_)));
+            if (!ci) return nullptr;
+            int64_t v = ci->getSExtValue();
+            v = ue.op == UnaryOp::Not ? (v == 0) : ~v;
+            return llvm::ConstantInt::get(expectedTy, (uint64_t)v, true);
+        }
         if (ue.op != UnaryOp::Neg) return nullptr;
         auto *inner = evalConstInit(*ue.operand, expectedTy);
         if (!inner) return nullptr;
@@ -1029,6 +1071,24 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
         // common case of same-width integer arithmetic in an initializer;
         // not a general constexpr interpreter.
         auto &be = static_cast<BinaryExpr &>(e);
+        if (expectedTy->isFloatingPointTy()) {
+            if (e.type && e.type->isInteger()) {   // 'double d = 7 / 2;' divides ints
+                auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                    evalConstInit(e, llvm::Type::getInt64Ty(ctx_)));
+                return ci ? llvm::ConstantFP::get(expectedTy, (double)ci->getSExtValue()) : nullptr;
+            }
+            auto *fl = llvm::dyn_cast_or_null<llvm::ConstantFP>(evalConstInit(*be.left, expectedTy));
+            auto *fr = llvm::dyn_cast_or_null<llvm::ConstantFP>(evalConstInit(*be.right, expectedTy));
+            if (!fl || !fr) return nullptr;
+            double a = fl->getValueAPF().convertToDouble(), b = fr->getValueAPF().convertToDouble();
+            switch (be.op) {
+            case BinaryOp::Add: return llvm::ConstantFP::get(expectedTy, a + b);
+            case BinaryOp::Sub: return llvm::ConstantFP::get(expectedTy, a - b);
+            case BinaryOp::Mul: return llvm::ConstantFP::get(expectedTy, a * b);
+            case BinaryOp::Div: return llvm::ConstantFP::get(expectedTy, a / b);
+            default: return nullptr;
+            }
+        }
         auto *lhs = evalConstInit(*be.left, expectedTy);
         auto *rhs = evalConstInit(*be.right, expectedTy);
         auto *lci = lhs ? llvm::dyn_cast<llvm::ConstantInt>(lhs) : nullptr;
@@ -1075,12 +1135,53 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
         // Reference to another global (e.g. a static array's address) — under
         // opaque pointers the global's own address already *is* "pointer to
         // its first element", so no GEP is needed for array decay here.
-        auto it = globals_.find(static_cast<IdentExpr &>(e).name);
-        if (it == globals_.end()) return nullptr;
+        auto &name = static_cast<IdentExpr &>(e).name;
+        auto it = globals_.find(name);
+        if (it == globals_.end()) {   // a function: 'handlers[] = { on_a, on_b }'
+            auto *fn = mod_->getFunction(name);
+            return fn && expectedTy->isPointerTy() ? fn : nullptr;
+        }
         auto *c = llvm::dyn_cast<llvm::Constant>(it->second);
         if (!c) return nullptr;
+        // An enumerator (or another constant) read by value.
+        if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(c);
+            gv && gv->isConstant() && gv->hasInitializer() && !expectedTy->isPointerTy()) {
+            if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer())) {
+                bool sgn = !(e.type && e.type->isInteger() && e.type->kind <= TypeKind::UInt64) ||
+                           static_cast<PrimType &>(*e.type).isSigned();
+                auto v = sgn ? ci->getValue().sextOrTrunc(64) : ci->getValue().zextOrTrunc(64);
+                if (expectedTy->isIntegerTy())
+                    return llvm::ConstantInt::get(ctx_, v.sextOrTrunc(expectedTy->getIntegerBitWidth()));
+                if (expectedTy->isFloatingPointTy())
+                    return llvm::ConstantFP::get(expectedTy, sgn ? (double)v.getSExtValue() : (double)v.getZExtValue());
+            }
+            return gv->getInitializer()->getType() == expectedTy ? gv->getInitializer() : nullptr;
+        }
         if (expectedTy->isPointerTy() && c->getType()->isPointerTy()) return c;
         return (c->getType() == expectedTy) ? c : nullptr;
+    }
+    case ExprKind::AddrOf: {
+        // '&global', '&table[2]'
+        if (!expectedTy->isPointerTy()) return nullptr;
+        auto &op = *static_cast<UnaryExpr &>(e).operand;
+        if (op.kind == ExprKind::Ident) {
+            auto it = globals_.find(static_cast<IdentExpr &>(op).name);
+            if (it != globals_.end()) return llvm::dyn_cast<llvm::Constant>(it->second);
+            return mod_->getFunction(static_cast<IdentExpr &>(op).name);
+        }
+        if (op.kind == ExprKind::Subscript) {
+            auto &se = static_cast<SubscriptExpr &>(op);
+            if (se.base->kind != ExprKind::Ident || !se.base->type || se.base->type->kind != TypeKind::Array)
+                return nullptr;
+            auto it = globals_.find(static_cast<IdentExpr &>(*se.base).name);
+            auto *g = it == globals_.end() ? nullptr : llvm::dyn_cast<llvm::GlobalVariable>(it->second);
+            auto *i64 = llvm::Type::getInt64Ty(ctx_);
+            auto *idx = llvm::dyn_cast_or_null<llvm::ConstantInt>(evalConstInit(*se.index, i64));
+            if (!g || !idx || !g->getValueType()->isArrayTy()) return nullptr;
+            llvm::Constant *ids[] = {llvm::ConstantInt::get(i64, 0), idx};
+            return llvm::ConstantExpr::getInBoundsGetElementPtr(g->getValueType(), g, ids);
+        }
+        return nullptr;
     }
     case ExprKind::Compound: {
         // Designated initializers ('{.field = v}' / '{[i] = v}') resolve to
@@ -1109,10 +1210,21 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
             std::vector<llvm::Constant *> fields(st->getNumElements(), nullptr);
             for (size_t i = 0; i < ci.inits.size(); ++i) {
                 int64_t slot = ci.resolvedSlots.empty() ? (int64_t)i : ci.resolvedSlots[i];
-                if (slot < 0 || slot >= (int64_t)st->getNumElements()) return nullptr;
-                auto *c = evalConstInit(*ci.inits[i], st->getElementType((unsigned)slot));
+                const FieldDecl *fd = structInitField(ci, slot);
+                unsigned idx = fd ? (unsigned)fd->index : (unsigned)slot;
+                if (idx >= st->getNumElements()) return nullptr;
+                auto *c = evalConstInit(*ci.inits[i], st->getElementType(idx));
                 if (!c) return nullptr;
-                fields[(size_t)slot] = c;
+                if (fd && fd->bitWidth >= 0) {   // OR into the shared unit
+                    auto *v = llvm::dyn_cast<llvm::ConstantInt>(c);
+                    if (!v) return nullptr;
+                    unsigned w = v->getBitWidth();
+                    llvm::APInt bits = v->getValue() & llvm::APInt::getLowBitsSet(w, fd->bitWidth);
+                    bits <<= fd->bitOffset;
+                    if (auto *prev = llvm::dyn_cast_or_null<llvm::ConstantInt>(fields[idx])) bits |= prev->getValue();
+                    c = llvm::ConstantInt::get(ctx_, bits);
+                }
+                fields[idx] = c;
             }
             for (unsigned i = 0; i < st->getNumElements(); ++i)
                 if (!fields[i]) fields[i] = llvm::Constant::getNullValue(st->getElementType(i));
@@ -1346,7 +1458,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
     case StmtKind::Break: {
         auto &bs = static_cast<BreakStmt &>(s);
         if (auto *t = env.target(bs.label)) {
-            emitScopedJoins(env, t->breakJoins);
+            emitDefers(env, t->breakKeep, DeferExit::Leave);
             builder_.CreateBr(t->breakBB);
         }
         break;
@@ -1355,13 +1467,13 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
         auto &cs = static_cast<ContinueStmt &>(s);
         auto *t = env.target(cs.label);
         if (t && t->continueBB) {
-            emitScopedJoins(env, t->continueJoins);
+            emitDefers(env, t->continueKeep, DeferExit::Leave);
             builder_.CreateBr(t->continueBB);
         }
         break;
     }
     case StmtKind::Defer: {
-        // Register the defer body to be emitted at return/exit
+        // Emitted wherever control leaves this block (see emitDefers)
         auto &ds = static_cast<DeferStmt &>(s);
         env.deferList.push_back(&ds);
         env.deferLocals.push_back(env.locals);
@@ -1383,7 +1495,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
                     cond = builder_.CreateICmpNE(cond,
                         llvm::ConstantInt::get(cond->getType(), 0), "ifconst.cond");
                 auto *thenBB  = llvm::BasicBlock::Create(ctx_, "ifconst.then", env.fn);
-                auto *elseBB  = llvm::BasicBlock::Create(ctx_, "ifconst.else", env.fn);
+                auto *elseBB  = ics.else_ ? llvm::BasicBlock::Create(ctx_, "ifconst.else", env.fn) : nullptr;
                 auto *mergeBB = llvm::BasicBlock::Create(ctx_, "ifconst.merge", env.fn);
                 if (cond) builder_.CreateCondBr(cond, thenBB, ics.else_ ? elseBB : mergeBB);
                 builder_.SetInsertPoint(thenBB);
@@ -1420,13 +1532,13 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
         auto &info = env.labelInfo[ls.label];
         info.emitted = true;
         info.joins = env.scopedJoins.size();
-        for (auto &b : env.blocks) info.blockJoins.push_back(b.joins);
+        for (auto &b : env.blocks) info.blockJoins.push_back(b.start.joins);
         genStmt(*ls.body, env);
         break;
     }
     case StmtKind::Goto: {
         auto &gs = static_cast<GotoStmt &>(s);
-        emitScopedJoins(env, joinsKeptByGoto(env, gs.label));
+        emitDefers(env, keptByGoto(env, gs), DeferExit::Leave);
         auto it = env.gotoLabels.find(gs.label);
         if (it != env.gotoLabels.end()) {
             builder_.CreateBr(it->second);
@@ -1726,7 +1838,7 @@ void CodeGen::genSwitch(SwitchStmt &s, FnEnv &env) {
     for (size_t i = 0; i < s.cases.size(); ++i) {
         builder_.SetInsertPoint(blocks[i]);
         beginBlock(env, &s.cases[i]);
-        for (auto &stmt : s.cases[i].body) genStmt(*stmt, env);
+        genStmtList(s.cases[i].body, env);
         endBlock(env);
         if (!isTerminated(builder_.GetInsertBlock())) {
             auto *fallTo = (i + 1 < blocks.size()) ? blocks[i + 1] : exitBB;
@@ -1818,8 +1930,8 @@ void CodeGen::genReturn(ReturnStmt &s, FnEnv &env) {
         val = coerceToOptional(val, s.value->type, env.fnDecl ? env.fnDecl->returnType : nullptr);
         builder_.CreateStore(val, env.returnSlot);
     }
-    // Emit deferred statements in LIFO order before branching to return block
-    emitDefers(env, /*isErrorPath=*/false);
+    // The value is stored first: a defer can't change what is returned
+    emitDefers(env, {}, DeferExit::Leave);
     builder_.CreateBr(env.returnBB);
 }
 
@@ -1916,26 +2028,32 @@ void CodeGen::emitDropGlue(llvm::Value *addr, const TypePtr &t0, FnEnv &env, int
     }
 }
 
-void CodeGen::emitDefers(FnEnv &env, bool isErrorPath) {
+void CodeGen::emitDefers(FnEnv &env, PendingMark keep, DeferExit how) {
     // Walk registration positions newest-first: at position p, first join
     // any spawn_scoped threads started after the first p defers were
     // registered, then run defer p-1 — i.e. plain LIFO over both kinds.
     size_t j = env.scopedJoins.size();
-    for (size_t p = env.deferList.size() + 1; p-- > 0;) {
-        while (j > 0 && env.scopedJoins[j - 1].defers == p) emitScopedJoin(env.scopedJoins[--j], env);
-        if (p == 0) break;
+    for (size_t p = env.deferList.size() + 1; p-- > keep.defers;) {
+        while (j > keep.joins && env.scopedJoins[j - 1].defers == p) emitScopedJoin(env.scopedJoins[--j], env);
+        if (p == keep.defers) break;
         auto *ds = static_cast<DeferStmt *>(env.deferList[p - 1]);
-        // Normal exit: skip errdefers (they're for the error path only).
-        // Error exit: run everything — plain defers still owe their
-        // cleanup, on top of whatever errdefers add.
-        if (isErrorPath || !ds->isErrDefer) {
-            auto here = env.locals;
-            env.locals = env.deferLocals[p - 1];
-            beginBlock(env, ds);
-            genStmt(*ds->body, env);
-            endBlock(env);
-            env.locals = std::move(here);
-        }
+        // An errdefer is for the error path only; the error path owes the
+        // plain defers' cleanup too.
+        if (ds->isErrDefer && how != DeferExit::Error) continue;
+        // The body runs where the defer was written: with that place's
+        // bindings, and only the defers before it registered.
+        auto locals = env.locals;
+        auto defers = env.deferList;
+        auto deferLocals = env.deferLocals;
+        env.locals = deferLocals[p - 1];
+        env.deferList.resize(p - 1);
+        env.deferLocals.resize(p - 1);
+        beginBlock(env, ds);
+        genStmt(*ds->body, env);
+        endBlock(env);
+        env.locals = std::move(locals);
+        env.deferList = std::move(defers);
+        env.deferLocals = std::move(deferLocals);
     }
 }
 
@@ -1951,28 +2069,28 @@ void CodeGen::emitScopedJoin(const FnEnv::ScopedJoin &j, FnEnv &env) {
     builder_.SetInsertPoint(doneBB);
 }
 
-void CodeGen::emitScopedJoins(FnEnv &env, size_t keep) {
-    for (size_t j = env.scopedJoins.size(); j > keep;) emitScopedJoin(env.scopedJoins[--j], env);
-}
-
 void CodeGen::endBlock(FnEnv &env) {
-    size_t keep = env.blocks.back().joins;
-    if (!isTerminated(builder_.GetInsertBlock())) emitScopedJoins(env, keep);
-    env.scopedJoins.resize(keep);
+    PendingMark keep = env.blocks.back().start;
+    if (!isTerminated(builder_.GetInsertBlock())) emitDefers(env, keep, DeferExit::Leave);
+    env.deferList.resize(keep.defers);
+    env.deferLocals.resize(keep.defers);
+    env.scopedJoins.resize(keep.joins);
     env.blocks.pop_back();
 }
 
-// How many of the pending scoped threads a goto leaves running: those of the
-// blocks around both it and the label, except the ones it jumps back over.
-size_t CodeGen::joinsKeptByGoto(FnEnv &env, const std::string &label) const {
-    auto it = env.labelInfo.find(label);
-    if (it == env.labelInfo.end()) return 0;
+// What a goto leaves pending: the defers in effect at the label (counted by
+// Sema), and the scoped threads of the blocks around both it and the label,
+// except the ones it jumps back over.
+PendingMark CodeGen::keptByGoto(FnEnv &env, const GotoStmt &gs) const {
+    PendingMark keep{(size_t)gs.deferDepth, 0};
+    auto it = env.labelInfo.find(gs.label);
+    if (it == env.labelInfo.end()) return keep;
     auto &to = it->second;
     size_t common = 0;
     while (common < env.blocks.size() && common < to.blocks.size() && env.blocks[common].key == to.blocks[common])
         ++common;
-    size_t keep = common < env.blocks.size() ? env.blocks[common].joins : env.scopedJoins.size();
-    if (to.emitted) keep = std::min(keep, common < to.blocks.size() ? to.blockJoins[common] : to.joins);
+    keep.joins = common < env.blocks.size() ? env.blocks[common].start.joins : env.scopedJoins.size();
+    if (to.emitted) keep.joins = std::min(keep.joins, common < to.blocks.size() ? to.blockJoins[common] : to.joins);
     return keep;
 }
 
@@ -2451,6 +2569,22 @@ llvm::Value *CodeGen::genFnEval(FnEvalExpr &e) {
     return genFunctionProto(*e.matchedMethod);
 }
 
+// Runs a static local's initializer the first time control gets here.
+void CodeGen::initStaticLocal(VarDeclStmt &s, llvm::GlobalVariable *gv, llvm::GlobalVariable *guard, FnEnv &env) {
+    auto *guardVal = builder_.CreateLoad(llvm::Type::getInt1Ty(ctx_),
+                                          guard, "guard");
+    auto *initBB = llvm::BasicBlock::Create(ctx_, "static.init", env.fn);
+    auto *contBB = llvm::BasicBlock::Create(ctx_, "static.cont", env.fn);
+    builder_.CreateCondBr(guardVal, contBB, initBB);
+    builder_.SetInsertPoint(initBB);
+    auto *val = genExpr(*s.init, env);
+    val = coerceToOptional(val, s.init->type, s.resolvedType ? s.resolvedType : s.declType);
+    builder_.CreateStore(val, gv, s.isVolatile);
+    builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_), guard);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+}
+
 void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
     auto typeToUse = s.resolvedType ? s.resolvedType : s.declType;
     // Function pointer types (fn RetType(Params)) must be stored as opaque ptr,
@@ -2461,6 +2595,12 @@ void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
 
     // ── Static local variables → module-level global with internal linkage ──
     if (s.isStatic) {
+        auto known = staticLocals_.find(&s);
+        if (known != staticLocals_.end()) {
+            globals_[s.name] = known->second.first;
+            if (s.init) initStaticLocal(s, known->second.first, known->second.second, env);
+            return;
+        }
         std::string globalName = env.fnDecl->name + "." + s.name;
         auto *gv = new llvm::GlobalVariable(
             *mod_, allocaTy, /*isConstant=*/false,
@@ -2479,18 +2619,10 @@ void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
                 *mod_, llvm::Type::getInt1Ty(ctx_), false,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantInt::getFalse(ctx_), guardName);
-            auto *guardVal = builder_.CreateLoad(llvm::Type::getInt1Ty(ctx_),
-                                                  guardGV, "guard");
-            auto *initBB = llvm::BasicBlock::Create(ctx_, "static.init", env.fn);
-            auto *contBB = llvm::BasicBlock::Create(ctx_, "static.cont", env.fn);
-            builder_.CreateCondBr(guardVal, contBB, initBB);
-            builder_.SetInsertPoint(initBB);
-            auto *val = genExpr(*s.init, env);
-            val = coerceToOptional(val, s.init->type, typeToUse);
-            builder_.CreateStore(val, gv, s.isVolatile);
-            builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_), guardGV);
-            builder_.CreateBr(contBB);
-            builder_.SetInsertPoint(contBB);
+            staticLocals_[&s] = {gv, guardGV};
+            initStaticLocal(s, gv, guardGV, env);
+        } else {
+            staticLocals_[&s] = {gv, nullptr};
         }
         return;
     }
@@ -2661,6 +2793,9 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
             return vecVal;
         }
         if (ty->isStructTy() || ty->isArrayTy()) {
+            // A long constant list ('char s[] = "..."') is one constant.
+            if (ty->isArrayTy() && ci.inits.size() > 8)
+                if (auto *c = evalConstInit(ci, ty)) return c;
             auto *alloca = createEntryAlloca(env, ty, "compound.init");
             // Zero-init first: designators can skip slots, and a shorter
             // initializer list than the aggregate's size is valid C
@@ -2670,6 +2805,8 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
             for (size_t i = 0; i < ci.inits.size(); ++i) {
                 int64_t slot = ci.resolvedSlots.empty() ? (int64_t)i : ci.resolvedSlots[i];
                 auto *val = genExpr(*ci.inits[i], env);
+                const FieldDecl *fd = ty->isStructTy() ? structInitField(ci, slot) : nullptr;
+                if (fd) slot = fd->index;
                 llvm::Value *gep = ty->isStructTy()
                     ? builder_.CreateStructGEP(ty, alloca, (unsigned)slot)
                     : builder_.CreateGEP(ty, alloca,
@@ -2678,6 +2815,12 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
                 auto *slotTy = ty->isStructTy() ? ty->getStructElementType((unsigned)slot)
                                                  : llvm::cast<llvm::ArrayType>(ty)->getElementType();
                 val = coerceScalar(val, slotTy, ci.inits[i]->type);
+                if (fd && fd->bitWidth >= 0) {   // OR into the shared (zeroed) unit
+                    unsigned w = slotTy->getIntegerBitWidth();
+                    val = builder_.CreateAnd(val, llvm::ConstantInt::get(ctx_, llvm::APInt::getLowBitsSet(w, fd->bitWidth)));
+                    val = builder_.CreateShl(val, fd->bitOffset);
+                    val = builder_.CreateOr(builder_.CreateLoad(slotTy, gep, "bf.unit"), val);
+                }
                 builder_.CreateStore(val, gep);
             }
             return builder_.CreateLoad(ty, alloca, "compound");
@@ -2704,7 +2847,7 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
         // Error path: return a zero/null optional from this function
         builder_.SetInsertPoint(errBB);
         env.hasError = true;
-        emitDefers(env, /*isErrorPath=*/true);
+        emitDefers(env, {}, DeferExit::Error);
         if (env.returnSlot) {
             auto *slotTy = static_cast<llvm::AllocaInst *>(env.returnSlot)->getAllocatedType();
             builder_.CreateStore(llvm::Constant::getNullValue(slotTy), env.returnSlot);
@@ -2988,6 +3131,11 @@ llvm::Value *CodeGen::genAddrOf(UnaryExpr &e, FnEnv &env) {
 llvm::Value *CodeGen::genDeref(UnaryExpr &e, FnEnv &env, bool wantAddr) {
     auto *ptr = genExpr(*e.operand, env);
     if (wantAddr) return ptr; // already a pointer
+    TypePtr opTy = e.operand->type;
+    TypePtr pointee = !opTy ? nullptr
+                    : opTy->kind == TypeKind::Pointer   ? static_cast<PointerType &>(*opTy).base
+                    : opTy->kind == TypeKind::Reference ? static_cast<ReferenceType &>(*opTy).base : nullptr;
+    if (pointee && pointee->kind == TypeKind::Function) return ptr;   // '*f' is f
     auto *baseTy = e.type ? lowerType(e.type) : llvm::Type::getInt32Ty(ctx_);
     auto *ld = builder_.CreateLoad(baseTy, ptr, pointeeIsVolatile(e.operand->type), "deref");
     tagAccess(ld, e.type, &e);
@@ -3219,6 +3367,20 @@ llvm::Value *CodeGen::genBinary(BinaryExpr &e, FnEnv &env) {
         phi->addIncoming(llvm::ConstantInt::getTrue(ctx_), lhsBB);
         phi->addIncoming(rhsVal, rhsEndBB);
         return phi;
+    }
+
+    // 'n + p' / 'n + arr' is 'p + n' (n is still evaluated first).
+    auto addressLike = [](const TypePtr &t) {
+        return t && (t->kind == TypeKind::Pointer || t->kind == TypeKind::Array);
+    };
+    if (e.op == BinaryOp::Add && addressLike(e.right->type) && !addressLike(e.left->type)) {
+        auto *n = indexToI64(builder_, genExpr(*e.left, env), e.left->type);
+        bool arr = e.right->type->kind == TypeKind::Array;
+        auto *base = arr ? decayArrayToPtr(*e.right, env) : genExpr(*e.right, env);
+        auto *elemTy = lowerType(arr ? static_cast<ArrayType &>(*e.right->type).element
+                                     : static_cast<PointerType &>(*e.right->type).base);
+        if (elemTy->isVoidTy()) elemTy = llvm::Type::getInt8Ty(ctx_);
+        return builder_.CreateGEP(elemTy, base, n, "ptrarith");
     }
 
     // Array+int arithmetic: T[N] + int → T* via GEP (array decay)
@@ -4742,6 +4904,21 @@ llvm::Value *CodeGen::genCast(CastExpr &e, FnEnv &env) {
 }
 
 // ── Assignment ────────────────────────────────────────────────────────────────
+static BinaryOp compoundOp(AssignOp op) {
+    switch (op) {
+    case AssignOp::SubAssign: return BinaryOp::Sub;
+    case AssignOp::MulAssign: return BinaryOp::Mul;
+    case AssignOp::DivAssign: return BinaryOp::Div;
+    case AssignOp::ModAssign: return BinaryOp::Mod;
+    case AssignOp::AndAssign: return BinaryOp::BitAnd;
+    case AssignOp::OrAssign:  return BinaryOp::BitOr;
+    case AssignOp::XorAssign: return BinaryOp::BitXor;
+    case AssignOp::ShlAssign: return BinaryOp::Shl;
+    case AssignOp::ShrAssign: return BinaryOp::Shr;
+    default:                  return BinaryOp::Add;
+    }
+}
+
 llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
     // Vector-lane assignment: 'v[i] = x' on a vec<T,N> (std::simd). Same
     // shape as the bitfield case below — read the whole SSA value, modify
@@ -4761,14 +4938,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
             llvm::Value *newVal = rhs;
             if (e.op != AssignOp::Assign) {
                 auto *cur = builder_.CreateExtractElement(oldVec, idx, "vec.cur");
-                BinaryOp binOp;
-                switch (e.op) {
-                case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-                case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-                case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-                case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-                default:                  binOp = BinaryOp::Add; break;
-                }
+                BinaryOp binOp = compoundOp(e.op);
                 newVal = applyBinaryOp(binOp, cur, rhs, se.type);
             }
             auto *newVec = builder_.CreateInsertElement(oldVec, newVal, idx, "vec.new");
@@ -4811,20 +4981,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
 
             llvm::Value *newVal = rhs;
             if (e.op != AssignOp::Assign) {
-                BinaryOp binOp;
-                switch (e.op) {
-                case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-                case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-                case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-                case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-                case AssignOp::ModAssign: binOp = BinaryOp::Mod; break;
-                case AssignOp::AndAssign: binOp = BinaryOp::BitAnd; break;
-                case AssignOp::OrAssign:  binOp = BinaryOp::BitOr;  break;
-                case AssignOp::XorAssign: binOp = BinaryOp::BitXor; break;
-                case AssignOp::ShlAssign: binOp = BinaryOp::Shl;    break;
-                case AssignOp::ShrAssign: binOp = BinaryOp::Shr;    break;
-                default:                  binOp = BinaryOp::Add;   break;
-                }
+                BinaryOp binOp = compoundOp(e.op);
                 newVal = applyBinaryOp(binOp, curVal, rhs, fd->type);
             }
 
@@ -4858,20 +5015,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
         // Compound assignment: load LHS, apply op, store
         auto *cur = builder_.CreateLoad(lhsTy, addr, vol, "cur");
         tagAccess(cur, e.lhs->type, e.lhs.get());
-        BinaryOp binOp;
-        switch (e.op) {
-        case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-        case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-        case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-        case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-        case AssignOp::ModAssign: binOp = BinaryOp::Mod; break;
-        case AssignOp::AndAssign: binOp = BinaryOp::BitAnd; break;
-        case AssignOp::OrAssign:  binOp = BinaryOp::BitOr;  break;
-        case AssignOp::XorAssign: binOp = BinaryOp::BitXor; break;
-        case AssignOp::ShlAssign: binOp = BinaryOp::Shl;    break;
-        case AssignOp::ShrAssign: binOp = BinaryOp::Shr;    break;
-        default:                  binOp = BinaryOp::Add;    break;
-        }
+        BinaryOp binOp = compoundOp(e.op);
         if (e.lhs->type && e.lhs->type->kind == TypeKind::Pointer &&
             (binOp == BinaryOp::Add || binOp == BinaryOp::Sub) && rhs->getType()->isIntegerTy()) {
             // 'p += n' / 'p -= n': advance by n elements, like 'p + n'.
@@ -4883,6 +5027,9 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
             tagAccess(builder_.CreateStore(val, addr, vol), e.lhs->type, e.lhs.get());
             return val;
         }
+        // 'd += n': an integer right side converts to a floating-point left's type.
+        if (lhsTy->isFloatingPointTy() && rhs->getType()->isIntegerTy())
+            rhs = coerceScalar(rhs, lhsTy, e.rhs->type);
         val = applyBinaryOp(binOp, cur, rhs, e.lhs->type);
     }
 

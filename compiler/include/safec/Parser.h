@@ -2,6 +2,8 @@
 #include "safec/AST.h"
 #include "safec/Token.h"
 #include "safec/Diagnostic.h"
+#include <optional>
+#include <unordered_map>
 #include <vector>
 #include <string>
 #include <unordered_set>
@@ -45,6 +47,14 @@ private:
 
     // ── Type parsing ──────────────────────────────────────────────────────────
     TypePtr parseType();
+    TypePtr parseTypeImpl();
+    // The type of the next declarator in a list ('int a, *b;'), from
+    // declBase_ / declBaseVolatile_ as the caller restored them.
+    TypePtr parseNextDeclaratorType();
+    // An integer constant expression (enumerators, case labels).
+    std::optional<int64_t> foldIntConstant(const Expr &e) const;
+    int64_t parseIntConstant(const std::string &what);
+    bool startsDeclarator() const;
     TypePtr parseBaseType();           // primitive / struct / named type
     TypePtr parseBaseTypeImpl();       // parseBaseType minus leading qualifiers
     // Array / pointer suffixes. 'baseVolatile' says the base type was
@@ -114,7 +124,7 @@ private:
     // pendingNamespaceDecls_) it's collected and drained into
     // TranslationUnit::decls once parsing completes, letting Sema's normal
     // collectStruct()/resolveType() machinery pick it up unmodified.
-    std::vector<DeclPtr> pendingAnonStructs_;
+    std::vector<DeclPtr> pendingAnonStructs_;   // also enums and local typedefs
     int                  anonStructCounter_ = 0;
 
     // 'volatile' qualifier tracking. baseVolatile_ is set by every
@@ -128,6 +138,17 @@ private:
     bool typeVolatile_ = false;
     // Typedef names whose aliased type was declared volatile (see parseTypedef).
     std::unordered_set<std::string> volatileTypedefs_;
+
+    // Declarator lists: the type parseType() read before any '*', and the
+    // declarations after the first ('int a, *b;' at file scope, typedefs).
+    TypePtr declBase_;
+    bool    declBaseVolatile_ = false;
+    bool    lastWasPointer_ = false;
+    bool    baseTrailingConst_ = false;   // 'int const'
+    bool    typeTrailingConst_ = false;
+    TypePtr forcedBase_;                  // next parseBaseType() returns it
+    std::vector<DeclPtr> extraDecls_;
+    std::unordered_map<std::string, int64_t> enumConsts_;
 
     // ── malloc_defer() desugaring ────────────────────────────────────────────
     // 'T x = malloc_defer(n);' expands to two statements ('T x = alloc(n);'
@@ -215,7 +236,7 @@ private:
     // struct-field-parsing loop expects to consume it itself.
     std::unique_ptr<StructDecl> parseStructDecl(bool isUnion,
                                                  bool consumeTrailingSemicolon = true);
-    std::unique_ptr<EnumDecl>   parseEnumDecl();
+    std::unique_ptr<EnumDecl>   parseEnumDecl(bool consumeTrailingSemicolon = true);
     std::unique_ptr<TraitDecl>  parseTraitDecl();
     std::unique_ptr<RegionDecl> parseRegionDecl();
     DeclPtr                     parseTypedef();
@@ -223,6 +244,7 @@ private:
 
     // ── Statements ────────────────────────────────────────────────────────────
     StmtPtr parseStmt();
+    StmtPtr parseBody(const char *of);
     std::unique_ptr<CompoundStmt> parseCompoundStmt();
     StmtPtr parseIfStmt();
     StmtPtr parseWhileStmt();

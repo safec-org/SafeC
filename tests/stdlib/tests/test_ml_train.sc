@@ -26,7 +26,7 @@ static void tensor_drop(&FloatTensor t) {   // a heap tensor: destroyed in place
 // ── Gradient checks ──────────────────────────────────────────────────────────
 // loss(x) for a family of ops; compares Tensor::backward's gradient for x
 // with central differences.
-static &FloatTensor gc_loss_(int which, &FloatTensor x, const &FloatTensor aux) {
+static &FloatTensor gc_loss_(int which, &FloatTensor x, &FloatTensor aux) {
     if (which == 0) return tensor_mul(x.exp(), aux).sum();
     if (which == 1) return (tensor_mul(x.abs().add_scalar((float)1.5).log(), aux)).sum();
     if (which == 2) return tensor_mul(x.log_softmax(), aux).sum();
@@ -256,10 +256,10 @@ void t_dataset_csv() {
 }
 
 // ── Trainer ──────────────────────────────────────────────────────────────────
-static &FloatTensor clf_loss_(&Mlp m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor clf_loss_(&Mlp m, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(m.forward(x), y);
 }
-static &FloatTensor clf_logits_(&Mlp m, const &FloatTensor x) { return m.forward(x); }
+static &FloatTensor clf_logits_(&Mlp m, &FloatTensor x) { return m.forward(x); }
 
 void t_trainer_moons() {
     struct Rng rng = Rng::new(11UL);
@@ -282,7 +282,7 @@ void t_trainer_moons() {
     sp.train.free(); sp.test.free(); data.free();
 }
 
-static &FloatTensor reg_loss_(&Mlp m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor reg_loss_(&Mlp m, &FloatTensor x, const &FloatTensor y) {
     return tensor_mse_loss(m.forward(x), y);
 }
 
@@ -344,7 +344,7 @@ void t_autoencoders() {
     shapes.free();
 }
 
-static &FloatTensor shapes_logits_(&Mlp m, const &FloatTensor x) { return m.forward(x); }
+static &FloatTensor shapes_logits_(&Mlp m, &FloatTensor x) { return m.forward(x); }
 
 void t_vae() {
     struct Rng rng = Rng::new(4UL);
@@ -790,7 +790,7 @@ static unsigned long cg_nbias_(int which) {
     return 3UL;
 }
 
-static &FloatTensor cg_forward_(int which, const &FloatTensor x, const &FloatTensor w, const &FloatTensor b, &FloatTensor rm, &FloatTensor rv) {
+static &FloatTensor cg_forward_(int which, &FloatTensor x, &FloatTensor w, &FloatTensor b, &FloatTensor rm, &FloatTensor rv) {
     unsigned long sd = cg_side_(which);
     if (which == 0) return tensor_conv2d(x, w, b, 2UL, sd, sd, 3UL, 3UL, 1UL, 1UL);
     if (which == 1) return tensor_conv2d(x, w, b, 2UL, sd, sd, 3UL, 3UL, 2UL, 1UL);
@@ -852,7 +852,7 @@ static &FloatTensor cg_forward_(int which, const &FloatTensor x, const &FloatTen
     return x.dropout2d(2UL, sd * sd, (float)0.5, 1, &mask);
 }
 
-static &FloatTensor cg_loss_(int which, const &FloatTensor x, const &FloatTensor w, const &FloatTensor b, &FloatTensor rm, &FloatTensor rv,
+static &FloatTensor cg_loss_(int which, &FloatTensor x, &FloatTensor w, &FloatTensor b, &FloatTensor rm, &FloatTensor rv,
                         const &FloatTensor aux) {
     return tensor_mul(cg_forward_(which, x, w, b, rm, rv), aux).sum();
 }
@@ -971,7 +971,7 @@ void t_batch_norm_stats() {
 
 // Forward and backward of a batch large enough to run across the thread
 // pool, against the same computation on one thread.
-static void conv_run_(int deconv, const &FloatTensor x, const &FloatTensor w, const &FloatTensor b, const &FloatTensor aux,
+static void conv_run_(int deconv, &FloatTensor x, &FloatTensor w, &FloatTensor b, const &FloatTensor aux,
                       &FloatTensor outCopy, &FloatTensor dx, &FloatTensor dw, &FloatTensor db) {
     x.zero_grad(); w.zero_grad(); b.zero_grad();
     &FloatTensor y = deconv ? tensor_conv_transpose2d(x, w, b, 4UL, 16UL, 16UL, 4UL, 4UL, 2UL, 1UL)
@@ -1198,7 +1198,7 @@ static struct ConvNet skip_net_(&Rng rng) {
     return n;
 }
 
-static float skip_loss_(const &ConvNet n, const &FloatTensor x, const &FloatTensor aux) {
+static float skip_loss_(const &ConvNet n, &FloatTensor x, const &FloatTensor aux) {
     float v;
     unsafe { v = tensor_mul(n.forward(x), aux).sum()->data[0]; }
     return v;
@@ -1407,7 +1407,7 @@ void t_dropout_and_norms() {
 }
 
 // ── WGAN-GP: the penalty's parameter gradient against finite differences ───
-static float gp_value_(&Dcgan g, const &FloatTensor xh, &TensorArena stepArena) {
+static float gp_value_(&Dcgan g, &FloatTensor xh, &TensorArena stepArena) {
     float v = (float)0.0;
     dcgan_gradient_penalty_(g, xh, null, &v);
     stepArena.reset();
@@ -1470,11 +1470,11 @@ void t_wgan_gp_gradient() {
 }
 
 // ── End to end: a small residual CNN classifies 12x12 shapes ─────────────────
-static &FloatTensor cnn_clf_loss_(&ConvNet m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor cnn_clf_loss_(&ConvNet m, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(m.forward(x), y);
 }
 
-static &FloatTensor cnn_clf_logits_(&ConvNet m, const &FloatTensor x) {
+static &FloatTensor cnn_clf_logits_(&ConvNet m, &FloatTensor x) {
     int was = m.set_training(0);
     &FloatTensor l = m.forward(x);
     m.set_training(was);
@@ -1664,7 +1664,7 @@ static float conv_recon_err_(&ConvAutoencoder ae, const &Dataset d) {
     return e;
 }
 
-static &FloatTensor shapes8_logits_(&Mlp m, const &FloatTensor x) { return m.forward(x); }
+static &FloatTensor shapes8_logits_(&Mlp m, &FloatTensor x) { return m.forward(x); }
 
 // A classifier for the 8x8 shapes that judges conditional samples.
 static struct Mlp shapes8_judge_(const &Dataset shapes, &Rng rng) {

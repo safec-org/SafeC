@@ -2658,21 +2658,16 @@ bool Builder::build() {
 
 // ── public: check ─────────────────────────────────────────────────────────────
 
-bool Builder::check() {
-    std::string safecBin = findSafec();
-    fs::path checkDir = fs::path(root_) / "build" / "check";
-    fs::create_directories(checkDir);
-
+// The include directories of a front-end-only compile (check, lint).
+void Builder::checkIncludes(std::vector<std::string>& userIncs, std::vector<std::string>& foreignIncs) {
     // No ensureStdLib()/fetchAndBuildDeps() here on purpose — checking only
     // needs the std/ *headers* on the include path for declarations to
     // resolve, not the archived, linkable implementation, which is the
     // part of a full build that actually takes real time.
     std::string stdDir = findStdDir();
-    std::vector<std::string> userIncs;
     // std as <std/...> only (see safecIncludeDirs): a bare <math.h> is the
     // C library's.
     if (!stdDir.empty()) userIncs.push_back(fs::path(stdDir).parent_path().string());
-    std::vector<std::string> foreignIncs;
     fs::path projInc = fs::path(root_) / "include";
     if (fs::exists(projInc)) {
         // Both languages: a library's exported headers (see exportHeaders)
@@ -2682,6 +2677,43 @@ bool Builder::check() {
     }
     stdForeignInclude(foreignIncs, stdDir);
     depIncludes(userIncs, foreignIncs);
+}
+
+std::string Builder::lintOutput(const std::string& src, int& rc) {
+    std::vector<std::string> incs, foreign;
+    checkIncludes(incs, foreign);
+    std::string cmd = "\"" + findSafec() + "\" --lint";
+    for (auto& i : incs) cmd += " -I \"" + i + "\"";
+    for (auto& d : featureDefines()) cmd += " \"" + d + "\"";
+    if (manifest_.build.compatPreprocessor) cmd += " --compat-preprocessor";
+    cmd += " \"" + src + "\" 2>&1";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";   // cmd.exe strips the outer pair
+#endif
+    std::string out;
+#ifdef _WIN32
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+    FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+    if (!pipe) { rc = -1; return ""; }
+    char buf[256];
+    while (fgets(buf, sizeof buf, pipe)) out += buf;
+#ifdef _WIN32
+    rc = _pclose(pipe);
+#else
+    rc = pclose(pipe);
+#endif
+    return out;
+}
+
+bool Builder::check() {
+    std::string safecBin = findSafec();
+    fs::path checkDir = fs::path(root_) / "build" / "check";
+    fs::create_directories(checkDir);
+
+    std::vector<std::string> userIncs, foreignIncs;
+    checkIncludes(userIncs, foreignIncs);
 
     fs::path srcDir = fs::path(root_) / "src";
     std::vector<std::string> srcs;
@@ -2881,14 +2913,14 @@ int Builder::run(const std::vector<std::string>& args) {
         std::cerr << "safeguard: 'run' requires build.crate_type = \"bin\" "
                      "(this project builds a " << manifest_.build.crateType
                   << " — there is no executable entry point to run)\n";
-        return -1;
+        return 1;
     }
     if (isCrossTarget()) {
         std::cerr << "safeguard: 'run' can't execute a --target " << opts_.target
                   << " binary on this host — use 'build' and run it on the target\n";
-        return -1;
+        return 1;
     }
-    if (!build()) return -1;
+    if (!build()) return 1;
     std::string out = outputPath();
     std::vector<std::string> cmd = { out };
     for (auto& a : args) cmd.push_back(a);

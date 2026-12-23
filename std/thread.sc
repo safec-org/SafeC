@@ -52,8 +52,9 @@ extern void AcquireSRWLockShared(Win32SrwLock_* rw);
 extern void AcquireSRWLockExclusive(Win32SrwLock_* rw);
 extern void ReleaseSRWLockShared(Win32SrwLock_* rw);
 extern void ReleaseSRWLockExclusive(Win32SrwLock_* rw);
-extern int  TryAcquireSRWLockShared(Win32SrwLock_* rw);
-extern int  TryAcquireSRWLockExclusive(Win32SrwLock_* rw);
+// These return BOOLEAN, one byte: the rest of the register is garbage.
+extern unsigned char TryAcquireSRWLockShared(Win32SrwLock_* rw);
+extern unsigned char TryAcquireSRWLockExclusive(Win32SrwLock_* rw);
 
 inline int thread_create_raw_(&unsigned long long tid, fn ?&Erased(?&Erased) func, ?&Erased arg) {
     unsafe {
@@ -105,7 +106,16 @@ inline int mutex_destroy(&unsigned long long m) {
 }
 
 int mutex_lock(&unsigned long long m)    { unsafe { EnterCriticalSection((Win32CritSec_*)(*m)); return 0; } }
-int mutex_trylock(&unsigned long long m) { unsafe { return TryEnterCriticalSection((Win32CritSec_*)(*m)) ? 0 : 1; } }
+int mutex_trylock(&unsigned long long m) {
+    unsafe {
+        if (!TryEnterCriticalSection((Win32CritSec_*)(*m))) return 1;
+        // A critical section lets its owner in again; a mutex doesn't, here
+        // or on the other systems. CRITICAL_SECTION's RecursionCount says so.
+        const int* recursion = (const int*)((const unsigned char*)(*m) + 12);
+        if (*recursion > 1) { LeaveCriticalSection((Win32CritSec_*)(*m)); return 1; }
+        return 0;
+    }
+}
 int mutex_unlock(&unsigned long long m)  { unsafe { LeaveCriticalSection((Win32CritSec_*)(*m)); return 0; } }
 
 inline int cond_init(&unsigned long long cv) {
@@ -154,8 +164,8 @@ inline int rwlock_destroy(&unsigned long long rw) {
 
 int rwlock_rdlock(&unsigned long long rw)    { unsafe { AcquireSRWLockShared((Win32SrwLock_*)(*rw)); return 0; } }
 int rwlock_wrlock(&unsigned long long rw)    { unsafe { AcquireSRWLockExclusive((Win32SrwLock_*)(*rw)); return 0; } }
-int rwlock_tryrdlock(&unsigned long long rw) { unsafe { return TryAcquireSRWLockShared((Win32SrwLock_*)(*rw)) ? 0 : 1; } }
-int rwlock_trywrlock(&unsigned long long rw) { unsafe { return TryAcquireSRWLockExclusive((Win32SrwLock_*)(*rw)) ? 0 : 1; } }
+int rwlock_tryrdlock(&unsigned long long rw) { unsafe { return TryAcquireSRWLockShared((Win32SrwLock_*)(*rw)) != (unsigned char)0 ? 0 : 1; } }
+int rwlock_trywrlock(&unsigned long long rw) { unsafe { return TryAcquireSRWLockExclusive((Win32SrwLock_*)(*rw)) != (unsigned char)0 ? 0 : 1; } }
 int rwlock_rdunlock(&unsigned long long rw)  { unsafe { ReleaseSRWLockShared((Win32SrwLock_*)(*rw)); return 0; } }
 int rwlock_wrunlock(&unsigned long long rw)  { unsafe { ReleaseSRWLockExclusive((Win32SrwLock_*)(*rw)); return 0; } }
 

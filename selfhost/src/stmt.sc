@@ -66,6 +66,41 @@ int jump_snapshot() {
     return start;
 }
 
+// inside a defer's body: its loops and switches, the only targets a jump
+// there may have
+int g_jd = 0;              // the defer, 0 outside one
+int g_jt_label[GL_MAX];    // a loop's label (0: none), -1 for a switch
+int g_jt_n = 0;
+int g_jt_base = 0;         // where the current defer's own start
+
+void jump_push(int label) {
+    if (g_jt_n < GL_MAX) { g_jt_label[g_jt_n] = label; }
+    g_jt_n = g_jt_n + 1;
+}
+
+void leaves_defer(int s, const char* what) {
+    msg_reset();
+    msg_lit("'");
+    msg_lit(what);
+    msg_lit("' can't leave the body of ");
+    if ((g_node[g_jd].flags & NF_ERR) != 0) { msg_lit("an 'errdefer'"); } else { msg_lit("a 'defer'"); }
+    msg_lit(", which runs while its block is already being left");
+    error_node(s);
+}
+
+void jump_in_defer(int s, int is_break) {
+    if (g_jd == 0) { return; }
+    int label = g_node[s].sid;
+    int i = g_jt_base;
+    while (i < g_jt_n && i < GL_MAX) {
+        int t = g_jt_label[i];
+        if (label == 0 && (is_break == 1 || t != -1)) { return; }
+        if (label != 0 && t == label) { return; }
+        i = i + 1;
+    }
+    if (is_break == 1) { leaves_defer(s, "break"); } else { leaves_defer(s, "continue"); }
+}
+
 void jump_walk(int s) {
     if (s == 0) { return; }
     int mark = g_gs_n;
@@ -83,16 +118,21 @@ void jump_walk(int s) {
         if (g_node[s].b != 0) { jump_walk(g_node[s].b); g_gs_n = mark; }
         if (g_node[s].c != 0) { jump_walk(g_node[s].c); g_gs_n = mark; }
     } else if (k == S_WHILE || k == S_DO) {
+        jump_push(g_node[s].sid);
         jump_walk(g_node[s].b);
+        g_jt_n = g_jt_n - 1;
         g_gs_n = mark;
     } else if (k == S_FOR) {
         jump_walk(g_node[s].a);
+        jump_push(g_node[s].sid);
         jump_walk(g_node[s].d);
+        g_jt_n = g_jt_n - 1;
         g_gs_n = mark;
     } else if (k == S_UNSAFE) {
         jump_walk(g_node[s].a);
         g_gs_n = mark;
     } else if (k == S_SWITCH) {
+        jump_push(-1);
         int i = 0;
         while (i < g_node[s].nlist) {
             int c = g_list[g_node[s].list + i];
@@ -102,6 +142,7 @@ void jump_walk(int s) {
             g_gs_n = mark;
             i = i + 1;
         }
+        g_jt_n = g_jt_n - 1;
     } else if (k == S_MATCH) {
         int i = 0;
         while (i < g_node[s].nlist) {
@@ -130,7 +171,24 @@ void jump_walk(int s) {
             g_jl_n = g_jl_n + 1;
         }
         jump_walk(g_node[s].a);
+    } else if (k == S_DEFER) {
+        int outer = g_jd;
+        int base = g_jt_base;
+        g_jd = s;
+        g_jt_base = g_jt_n;
+        jump_walk(g_node[s].a);
+        g_jd = outer;
+        g_jt_base = base;
+        g_gs_n = mark;
+        if (g_gs_n < GJ_MAX) { g_gs_var[g_gs_n] = s; g_gs_n = g_gs_n + 1; }
+    } else if (k == S_RETURN) {
+        if (g_jd != 0) { leaves_defer(s, "return"); }
+    } else if (k == S_BREAK) {
+        jump_in_defer(s, 1);
+    } else if (k == S_CONTINUE) {
+        jump_in_defer(s, 0);
     } else if (k == S_GOTO) {
+        if (g_jd != 0) { leaves_defer(s, "goto"); return; }
         if (g_jg_n < GL_MAX) {
             g_jg_node[g_jg_n] = s;
             g_jg_start[g_jg_n] = jump_snapshot();
@@ -145,6 +203,9 @@ void check_goto_jumps(int body) {
     g_jl_n = 0;
     g_jg_n = 0;
     g_jv_n = 0;
+    g_jd = 0;
+    g_jt_n = 0;
+    g_jt_base = 0;
     jump_walk(body);
     int g = 0;
     while (g < g_jg_n) {
@@ -159,6 +220,17 @@ void check_goto_jumps(int body) {
                 int seen = 0;
                 int j = 0;
                 while (j < g_jg_len[g]) { if (g_jv[g_jg_start[g] + j] == vd) { seen = 1; } j = j + 1; }
+                if (seen == 0 && g_node[vd].kind == S_DEFER) {
+                    msg_reset();
+                    msg_lit("goto '");
+                    msg_str(g_node[gn].sid);
+                    msg_lit("' jumps over the 'defer' at line ");
+                    msg_int((long)g_tok[g_node[vd].tok].line);
+                    msg_lit(", which would still run at the end of the label's block; put the 'defer' ");
+                    msg_lit("before the goto, or in a block that ends before the label");
+                    error_node(gn);
+                    break;
+                }
                 if (seen == 0) {
                     msg_reset();
                     msg_lit("goto '");
@@ -190,14 +262,12 @@ void check_block(int s) {
     pop_scope();
 }
 
-void check_cond(int c, int is_while) {
+void check_cond(int c) {
     int t = check_expr(c);
     int k = g_ty[t].kind;
     if (is_err(t) == 1) { return; }
-    if (ty_is_int(t) == 1 || k == TY_PTR) { return; }
-    if (is_while == 0 && k == TY_REF) { return; }
-    if (is_while == 1) { err_at(c, "while condition must be boolean or numeric"); }
-    else { err_at(c, "condition must be boolean or numeric"); }
+    if (ty_is_int(t) == 1 || ty_is_float(t) == 1 || k == TY_PTR || k == TY_REF) { return; }
+    err_at(c, "condition must be boolean or numeric");
 }
 
 int strip_arr(int t) {
@@ -431,7 +501,7 @@ void check_stmt(int s) {
         return;
     }
     if (k == S_IF) {
-        check_cond(g_node[s].a, 0);
+        check_cond(g_node[s].a);
         check_stmt(g_node[s].b);
         if (g_node[s].c != 0) { check_stmt(g_node[s].c); }
         return;
@@ -451,7 +521,7 @@ void check_stmt(int s) {
     }
     if (k == S_WHILE || k == S_DO) {
         g_loop_head = 1;
-        check_cond(g_node[s].a, 1);
+        check_cond(g_node[s].a);
         g_loop_head = 0;
         g_loop_depth = g_loop_depth + 1;
         check_stmt(g_node[s].b);
@@ -486,7 +556,12 @@ void check_stmt(int s) {
         pop_scope();
         return;
     }
-    if (k == S_DEFER) { check_stmt(g_node[s].a); return; }
+    if (k == S_DEFER) {
+        g_in_defer = g_in_defer + 1;
+        check_stmt(g_node[s].a);
+        g_in_defer = g_in_defer - 1;
+        return;
+    }
     if (k == S_MATCH) { check_match_stmt(s); return; }
     if (k == S_SWITCH) { check_switch(s); return; }
     if (k == S_STATIC_ASSERT) { check_static_assert(s); return; }
@@ -512,6 +587,7 @@ void check_function(int f) {
     int saved_ret = g_cur_ret;
     int saved_loop = g_loop_depth;
     int saved_head = g_loop_head;
+    int saved_defer = g_in_defer;
     int saved_env = g_nenv;
     int saved_pure = g_pure;
     g_cur_fn = f;
@@ -533,6 +609,7 @@ void check_function(int f) {
     g_cur_ret = func_ret(f);
     g_loop_depth = 0;
     g_loop_head = 0;
+    g_in_defer = 0;
     g_pure = 0;
     if ((g_func[f].flags & NF_PURE) != 0) { g_pure = 1; }
     push_scope(0);
@@ -565,6 +642,7 @@ void check_function(int f) {
     g_cur_ret = saved_ret;
     g_loop_depth = saved_loop;
     g_loop_head = saved_head;
+    g_in_defer = saved_defer;
     g_nenv = saved_env;
     g_pure = saved_pure;
 }

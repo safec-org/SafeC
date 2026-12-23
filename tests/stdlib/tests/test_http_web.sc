@@ -523,7 +523,11 @@ void t_static_paths() {
 
 // ── Loopback servers ───────────────────────────────────────────────────────
 
+#if defined(_WIN32)
+static unsigned int alarm(unsigned int seconds) { return 0U; }   // no SIGALRM: CI's own time limit
+#else
 extern unsigned int alarm(unsigned int seconds);
+#endif
 extern int remove(const char* path);
 
 static struct Router g_app;

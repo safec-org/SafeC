@@ -69,6 +69,19 @@ void defer_after() {
     spawn_scoped(work, &c);
     defer c.n = 1;                        // EXPECT-ERROR: 'c' is lent to the thread started here by spawn_scoped
 }
+void inner_defers() {
+    struct Res r; r.n = 1;
+    {
+        defer r.drop();
+        spawn_scoped(use_res, &r);
+    }
+    struct Counter c; c.n = 0;
+    {
+        spawn_scoped(work, &c);
+        defer c.n = 1;                    // EXPECT-ERROR: 'c' is lent to the thread started here by spawn_scoped
+    }
+    c.n = 2;
+}
 
 // Joined twice.
 void join_loop() {

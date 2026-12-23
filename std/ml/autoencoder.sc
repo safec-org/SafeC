@@ -22,7 +22,7 @@ static unsigned long ae_rows_(const &FloatTensor t) {
 }
 
 // Reconstruction loss averaged over elements.
-static &FloatTensor ae_recon_mean_(const &FloatTensor out, const &FloatTensor x, int recon) {
+static &FloatTensor ae_recon_mean_(&FloatTensor out, &FloatTensor x, int recon) {
     if (recon == RECON_BCE) return tensor_bce_logits_loss(out, x);
     return tensor_mse_loss(out, x);
 }
@@ -66,17 +66,17 @@ struct Autoencoder Autoencoder::new(unsigned long inDim, const &AutoencoderConfi
     return ae;
 }
 
-&FloatTensor Autoencoder::encode(const &FloatTensor x) { return self.enc.forward(x); }
+&FloatTensor Autoencoder::encode(&FloatTensor x) { return self.enc.forward(x); }
 
-&FloatTensor Autoencoder::decode(const &FloatTensor z) {
+&FloatTensor Autoencoder::decode(&FloatTensor z) {
     return ae_output_(self.dec.forward(z), self.cfg.recon);
 }
 
-&FloatTensor Autoencoder::reconstruct(const &FloatTensor x) {
+&FloatTensor Autoencoder::reconstruct(&FloatTensor x) {
     return self.decode(self.encode(x));
 }
 
-&FloatTensor Autoencoder::loss(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor Autoencoder::loss(&FloatTensor x, const &FloatTensor y) {
     // the encoder's input: a copy of x, corrupted for a denoising AE
     &FloatTensor noisy = x.detach();
     unsafe { tensor_host_write_raw_((FloatTensor*)noisy); }
@@ -162,7 +162,7 @@ static &FloatTensor vae_kl_(const &FloatTensor mu, const &FloatTensor logvar, fl
     return inner.sum().scale((float)-0.5 / rows);
 }
 
-&FloatTensor Vae::loss(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor Vae::loss(&FloatTensor x, const &FloatTensor y) {
     &FloatTensor h = self.enc.forward(vae_cond_(self, x, y));
     &FloatTensor mu = self.muHead.forward(h);
     &FloatTensor logvar = self.logvarHead.forward(h);
@@ -338,7 +338,7 @@ static void vq_count_use_(&VqVae v, const &FloatTensor idx) {
     }
 }
 
-&FloatTensor VqVae::loss(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor VqVae::loss(&FloatTensor x, const &FloatTensor y) {
     &FloatTensor ze = self.enc.forward(x);
     vq_maintain_(self, ze);
     &FloatTensor idx = vq_nearest_(self, ze);
@@ -357,13 +357,13 @@ static void vq_count_use_(&VqVae v, const &FloatTensor idx) {
     return tensor_add(recon, vq);
 }
 
-&FloatTensor VqVae::encode(const &FloatTensor x) { return vq_nearest_(self, self.enc.forward(x)); }
+&FloatTensor VqVae::encode(&FloatTensor x) { return vq_nearest_(self, self.enc.forward(x)); }
 
 &FloatTensor VqVae::decode(const &FloatTensor codes) {
     return ae_output_(self.dec.forward(tensor_gather_rows(self.codebook, codes)), self.cfg.recon);
 }
 
-&FloatTensor VqVae::reconstruct(const &FloatTensor x) { return self.decode(self.encode(x)); }
+&FloatTensor VqVae::reconstruct(&FloatTensor x) { return self.decode(self.encode(x)); }
 
 void VqVae::free() { self.drop(); }
 
@@ -382,7 +382,7 @@ static void ae_net_check_(int ok, const &char what) {
 }
 
 // Runs 'net' forward in inference mode.
-static &FloatTensor ae_infer_(&ConvNet net, const &FloatTensor x) {
+static &FloatTensor ae_infer_(&ConvNet net, &FloatTensor x) {
     int was = net.set_training(0);
     &FloatTensor out = net.forward(x);
     net.set_training(was);
@@ -401,17 +401,17 @@ struct ConvAutoencoder ConvAutoencoder::new(struct ConvNet enc, struct ConvNet d
     return ae;
 }
 
-&FloatTensor ConvAutoencoder::encode(const &FloatTensor x) { return ae_infer_(&self.enc, x); }
+&FloatTensor ConvAutoencoder::encode(&FloatTensor x) { return ae_infer_(&self.enc, x); }
 
-&FloatTensor ConvAutoencoder::decode(const &FloatTensor z) {
+&FloatTensor ConvAutoencoder::decode(&FloatTensor z) {
     return ae_output_(ae_infer_(&self.dec, z), self.recon);
 }
 
-&FloatTensor ConvAutoencoder::reconstruct(const &FloatTensor x) {
+&FloatTensor ConvAutoencoder::reconstruct(&FloatTensor x) {
     return self.decode(self.encode(x));
 }
 
-&FloatTensor ConvAutoencoder::loss(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor ConvAutoencoder::loss(&FloatTensor x, const &FloatTensor y) {
     &FloatTensor out = self.dec.forward(self.enc.forward(x));
     &FloatTensor loss = ae_recon_mean_(out, x, self.recon);
     self.lastRecon = ae_value_(loss);
@@ -445,18 +445,18 @@ struct ConvVae ConvVae::new(struct ConvNet enc, struct ConvNet dec, const &VaeCo
 }
 
 // The encoder's input: x, plus one label plane per class for a CVAE.
-static &FloatTensor cvae_enc_in_(const &ConvVae v, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor cvae_enc_in_(const &ConvVae v, &FloatTensor x, const &FloatTensor y) {
     if (v.cfg.classes == 0UL) return x;
     return tensor_append_label_channels(x, y, v.cfg.classes, v.enc.inH, v.enc.inW);
 }
 
 // The decoder's input: z, plus the one-hot label for a CVAE.
-static &FloatTensor cvae_dec_in_(const &ConvVae v, const &FloatTensor z, const &FloatTensor y) {
+static &FloatTensor cvae_dec_in_(const &ConvVae v, &FloatTensor z, const &FloatTensor y) {
     if (v.cfg.classes == 0UL) return z;
     return tensor_concat_cols(z, y.one_hot(v.cfg.classes));
 }
 
-&FloatTensor ConvVae::loss(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor ConvVae::loss(&FloatTensor x, const &FloatTensor y) {
     &FloatTensor h = self.enc.forward(cvae_enc_in_(self, x, y));
     &FloatTensor mu = self.muHead.forward(h);
     &FloatTensor logvar = self.logvarHead.forward(h);
@@ -470,15 +470,15 @@ static &FloatTensor cvae_dec_in_(const &ConvVae v, const &FloatTensor z, const &
     return tensor_add(recon, kl.scale(self.cfg.beta));
 }
 
-&FloatTensor ConvVae::encode(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor ConvVae::encode(&FloatTensor x, const &FloatTensor y) {
     return self.muHead.forward(ae_infer_(&self.enc, cvae_enc_in_(self, x, y)));
 }
 
-&FloatTensor ConvVae::decode(const &FloatTensor z, const &FloatTensor y) {
+&FloatTensor ConvVae::decode(&FloatTensor z, const &FloatTensor y) {
     return ae_output_(ae_infer_(&self.dec, cvae_dec_in_(self, z, y)), self.cfg.recon);
 }
 
-&FloatTensor ConvVae::reconstruct(const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor ConvVae::reconstruct(&FloatTensor x, const &FloatTensor y) {
     return self.decode(self.encode(x, y), y);
 }
 

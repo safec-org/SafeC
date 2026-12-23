@@ -19,9 +19,9 @@ namespace safec {
 // every aggregate (struct, array, enum, tuple, optional, ...), which meant
 // e.g. static_assert(sizeof(struct Foo) == N) was checking a number that
 // had nothing to do with Foo's real size.
-static uint64_t constEvalTypeAlign(const TypePtr &ty);
+uint64_t constEvalTypeAlign(const TypePtr &ty);
 
-static uint64_t constEvalTypeSize(const TypePtr &ty) {
+uint64_t constEvalTypeSize(const TypePtr &ty) {
     if (!ty) return 0;
     switch (ty->kind) {
     case TypeKind::Void:                   return 0;
@@ -46,17 +46,13 @@ static uint64_t constEvalTypeSize(const TypePtr &ty) {
     }
     case TypeKind::Struct: {
         auto &st = static_cast<const StructType &>(*ty);
-        if (st.isUnion) {
-            uint64_t maxSize = 0;
-            for (auto &f : st.fields) {
-                uint64_t s = constEvalTypeSize(f.type);
-                if (s > maxSize) maxSize = s;
-            }
-            if (!st.isPacked) {
-                uint64_t align = constEvalTypeAlign(ty);
-                if (align > 1) maxSize = (maxSize + align - 1) / align * align;
-            }
-            return maxSize;
+        if (st.isUnion) {   // { i32 tag, payload }, see CodeGen::lowerStructType
+            uint64_t payload = 0, align = constEvalTypeAlign(ty);
+            for (auto &f : st.fields) payload = std::max(payload, constEvalTypeSize(f.type));
+            uint64_t payloadAlign = 1;
+            for (auto &f : st.fields) payloadAlign = std::max(payloadAlign, constEvalTypeAlign(f.type));
+            uint64_t size = std::max<uint64_t>(4, payloadAlign) + payload;
+            return (size + align - 1) / align * align;
         }
         uint64_t offset = 0;
         uint64_t maxAlign = 1;
@@ -116,13 +112,14 @@ static uint64_t constEvalTypeSize(const TypePtr &ty) {
     }
     case TypeKind::Vector: {
         auto &vt = static_cast<const VectorType &>(*ty);
-        return constEvalTypeSize(vt.element) * (uint64_t)vt.width;
+        uint64_t bytes = constEvalTypeSize(vt.element) * (uint64_t)vt.width, a = constEvalTypeAlign(ty);
+        return (bytes + a - 1) / a * a;
     }
     default:                               return 8;
     }
 }
 
-static uint64_t constEvalTypeAlign(const TypePtr &ty) {
+uint64_t constEvalTypeAlign(const TypePtr &ty) {
     if (!ty) return 1;
     switch (ty->kind) {
     case TypeKind::Void:                   return 1;
@@ -146,8 +143,8 @@ static uint64_t constEvalTypeAlign(const TypePtr &ty) {
     }
     case TypeKind::Struct: {
         auto &st = static_cast<const StructType &>(*ty);
-        if (st.isPacked) return 1;
-        uint64_t maxAlign = 1;
+        if (st.isPacked && !st.isUnion) return 1;
+        uint64_t maxAlign = st.isUnion ? 4 : 1;   // a union starts with its i32 tag
         for (auto &f : st.fields) {
             uint64_t a = constEvalTypeAlign(f.type);
             if (a > maxAlign) maxAlign = a;
@@ -180,7 +177,10 @@ static uint64_t constEvalTypeAlign(const TypePtr &ty) {
     }
     case TypeKind::Vector: {
         auto &vt = static_cast<const VectorType &>(*ty);
-        return constEvalTypeAlign(vt.element);
+        // a SIMD register's natural alignment: its size, rounded up to 2^n
+        uint64_t bytes = constEvalTypeSize(vt.element) * (uint64_t)vt.width, a = 1;
+        while (a < bytes) a *= 2;
+        return a;
     }
     default:                               return 8;
     }
@@ -407,8 +407,9 @@ bool ConstEvalEngine::run() {
                 checkFunctionForConstevalCalls(fn, false);
             }
             // Resolve if const statements within function bodies
-            if (fn.body) {
-                resolveIfConstInStmt(*fn.body);
+            // (A template's own body has no types yet; its instances do.)
+            if (fn.body && fn.genericParams.empty() && !fn.isDeferredGenericMethod) {
+                resolveIfConstInStmt(*fn.body, fn.isConst || fn.isConsteval);
             }
             break;
         }
@@ -484,74 +485,36 @@ bool ConstEvalEngine::resolveTypeArraySizes(const TypePtr &ty, bool allowVLA) {
     return ok;
 }
 
+// The statements directly inside 's'. Every pass below walks with this, so
+// none can miss a kind of statement.
+template <typename F>
+static void forEachChildStmt(Stmt &s, F f) {
+    auto one = [&](StmtPtr &c) { if (c) f(*c); };
+    switch (s.kind) {
+    case StmtKind::Compound: for (auto &c : static_cast<CompoundStmt &>(s).body) one(c); break;
+    case StmtKind::MultiVarDecl: for (auto &d : static_cast<MultiVarDeclStmt &>(s).decls) if (d) f(*d); break;
+    case StmtKind::If: one(static_cast<IfStmt &>(s).then); one(static_cast<IfStmt &>(s).else_); break;
+    case StmtKind::IfConst: one(static_cast<IfConstStmt &>(s).then); one(static_cast<IfConstStmt &>(s).else_); break;
+    case StmtKind::While: case StmtKind::DoWhile: one(static_cast<WhileStmt &>(s).body); break;
+    case StmtKind::For: one(static_cast<ForStmt &>(s).init); one(static_cast<ForStmt &>(s).body); break;
+    case StmtKind::Unsafe: if (static_cast<UnsafeStmt &>(s).body) f(*static_cast<UnsafeStmt &>(s).body); break;
+    case StmtKind::Defer: one(static_cast<DeferStmt &>(s).body); break;
+    case StmtKind::Label: one(static_cast<LabelStmt &>(s).body); break;
+    case StmtKind::Match: for (auto &arm : static_cast<MatchStmt &>(s).arms) one(arm.body); break;
+    case StmtKind::Switch: for (auto &c : static_cast<SwitchStmt &>(s).cases) for (auto &b : c.body) one(b); break;
+    default: break;
+    }
+}
+
 bool ConstEvalEngine::resolveStmtArraySizes(Stmt &s, bool insideUnsafe) {
     bool ok = true;
-    switch (s.kind) {
-    case StmtKind::Compound: {
-        auto &cs = static_cast<CompoundStmt &>(s);
-        for (auto &child : cs.body) ok = resolveStmtArraySizes(*child, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::VarDecl: {
-        auto &vd = static_cast<VarDeclStmt &>(s);
-        // VLA only for a local variable's own array type, and only inside
-        // 'unsafe{}' (see the ArrayType::size==-2 comment on
-        // resolveTypeArraySizes) — matches the "any C feature not natively
-        // modeled must at least work in unsafe{}" rule applied everywhere
-        // else in this pass (bitfields, designated inits, etc. don't need
-        // it since those are always foldable/well-defined; a VLA's whole
-        // point is a runtime-determined size, which is inherently unsafe).
-        ok = resolveTypeArraySizes(vd.declType, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::MultiVarDecl: {
-        auto &mv = static_cast<MultiVarDeclStmt &>(s);
-        for (auto &d : mv.decls) ok = resolveStmtArraySizes(*d, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::Switch: {
-        auto &sw = static_cast<SwitchStmt &>(s);
-        for (auto &c : sw.cases)
-            for (auto &stmt : c.body) ok = resolveStmtArraySizes(*stmt, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::If: {
-        auto &is = static_cast<IfStmt &>(s);
-        if (is.then)  ok = resolveStmtArraySizes(*is.then, insideUnsafe) && ok;
-        if (is.else_) ok = resolveStmtArraySizes(*is.else_, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::While:
-    case StmtKind::DoWhile: {
-        auto &ws = static_cast<WhileStmt &>(s);
-        if (ws.body) ok = resolveStmtArraySizes(*ws.body, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::For: {
-        auto &fs = static_cast<ForStmt &>(s);
-        if (fs.init) ok = resolveStmtArraySizes(*fs.init, insideUnsafe) && ok;
-        if (fs.body) ok = resolveStmtArraySizes(*fs.body, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::Unsafe: {
-        auto &us = static_cast<UnsafeStmt &>(s);
-        if (us.body) ok = resolveStmtArraySizes(*us.body, /*insideUnsafe=*/true) && ok;
-        break;
-    }
-    case StmtKind::Defer: {
-        auto &ds = static_cast<DeferStmt &>(s);
-        if (ds.body) ok = resolveStmtArraySizes(*ds.body, insideUnsafe) && ok;
-        break;
-    }
-    case StmtKind::Match: {
-        auto &ms = static_cast<MatchStmt &>(s);
-        for (auto &arm : ms.arms)
-            if (arm.body) ok = resolveStmtArraySizes(*arm.body, insideUnsafe) && ok;
-        break;
-    }
-    default:
-        break;
-    }
+    // A VLA is only a local variable's own array type, inside 'unsafe{}'
+    // (see the ArrayType::size == -2 comment on resolveTypeArraySizes): its
+    // size is only known at run time.
+    if (s.kind == StmtKind::VarDecl)
+        ok = resolveTypeArraySizes(static_cast<VarDeclStmt &>(s).declType, insideUnsafe);
+    if (s.kind == StmtKind::Unsafe) insideUnsafe = true;
+    forEachChildStmt(s, [&](Stmt &c) { ok = resolveStmtArraySizes(c, insideUnsafe) && ok; });
     return ok;
 }
 
@@ -586,57 +549,34 @@ bool ConstEvalEngine::resolveArraySizes() {
     return ok;
 }
 
-// Resolve all IfConstStmt nodes in a statement tree.
-void ConstEvalEngine::resolveIfConstInStmt(Stmt &s) {
-    switch (s.kind) {
-    case StmtKind::IfConst: {
+// Decides the 'if const' and 'static_assert' statements in a function body
+// that Sema couldn't (their conditions call const functions, say).
+void ConstEvalEngine::resolveIfConstInStmt(Stmt &s, bool constFn) {
+    if (s.kind == StmtKind::IfConst) {
         auto &ics = static_cast<IfConstStmt &>(s);
         if (ics.cond && !ics.constResult.has_value()) {   // Sema may have decided already
             auto val = evalExpr(*ics.cond);
             if (val) ics.constResult = val->toBool();
         }
-        // Recurse into both branches for nested if const
-        if (ics.then)  resolveIfConstInStmt(*ics.then);
-        if (ics.else_) resolveIfConstInStmt(*ics.else_);
-        break;
+        // Only the branch taken exists.
+        if (ics.constResult.has_value()) {
+            auto &taken = *ics.constResult ? ics.then : ics.else_;
+            if (taken) resolveIfConstInStmt(*taken, constFn);
+            return;
+        }
     }
-    case StmtKind::Compound: {
-        auto &cs = static_cast<CompoundStmt &>(s);
-        for (auto &sub : cs.body) resolveIfConstInStmt(*sub);
-        break;
+    if (s.kind == StmtKind::StaticAssert && !constFn) {   // in a const fn: checked when it is evaluated
+        auto &sa = static_cast<StaticAssertStmt &>(s);
+        if (sa.cond) {
+            int before = diag_.errorCount();
+            auto val = evalExpr(*sa.cond);
+            if (!val && diag_.errorCount() == before)
+                diag_.error(sa.loc, "static_assert condition is not a compile-time constant");
+            else if (val && !val->toBool())
+                diag_.error(sa.loc, "static_assert failed" + (sa.message.empty() ? "" : ": " + sa.message));
+        }
     }
-    case StmtKind::If: {
-        auto &is = static_cast<IfStmt &>(s);
-        if (is.then)  resolveIfConstInStmt(*is.then);
-        if (is.else_) resolveIfConstInStmt(*is.else_);
-        break;
-    }
-    case StmtKind::While:
-    case StmtKind::DoWhile: {
-        auto &ws = static_cast<WhileStmt &>(s);
-        if (ws.body) resolveIfConstInStmt(*ws.body);
-        break;
-    }
-    case StmtKind::For: {
-        auto &fs = static_cast<ForStmt &>(s);
-        if (fs.init) resolveIfConstInStmt(*fs.init);
-        if (fs.body) resolveIfConstInStmt(*fs.body);
-        break;
-    }
-    case StmtKind::Unsafe: {
-        auto &us = static_cast<UnsafeStmt &>(s);
-        if (us.body) resolveIfConstInStmt(*us.body);
-        break;
-    }
-    case StmtKind::Switch: {
-        auto &sw = static_cast<SwitchStmt &>(s);
-        for (auto &c : sw.cases)
-            for (auto &stmt : c.body) resolveIfConstInStmt(*stmt);
-        break;
-    }
-    default:
-        break;
-    }
+    forEachChildStmt(s, [&](Stmt &c) { resolveIfConstInStmt(c, constFn); });
 }
 
 // =============================================================================
@@ -651,75 +591,32 @@ void ConstEvalEngine::checkFunctionForConstevalCalls(const FunctionDecl &fn,
 
 void ConstEvalEngine::checkStmtForConstevalCalls(const Stmt &s,
                                                   bool inConstContext) {
+    auto expr = [&](const ExprPtr &e, bool constCtx) { if (e) checkExprForConstevalCalls(*e, constCtx); };
     switch (s.kind) {
-    case StmtKind::Compound: {
-        auto &cs = static_cast<const CompoundStmt &>(s);
-        for (auto &sub : cs.body) checkStmtForConstevalCalls(*sub, inConstContext);
-        break;
-    }
-    case StmtKind::Expr: {
-        auto &es = static_cast<const ExprStmt &>(s);
-        if (es.expr) checkExprForConstevalCalls(*es.expr, inConstContext);
-        break;
-    }
-    case StmtKind::If: {
-        auto &is = static_cast<const IfStmt &>(s);
-        if (is.cond) checkExprForConstevalCalls(*is.cond, inConstContext);
-        if (is.then)  checkStmtForConstevalCalls(*is.then, inConstContext);
-        if (is.else_) checkStmtForConstevalCalls(*is.else_, inConstContext);
-        break;
-    }
+    case StmtKind::Expr:    expr(static_cast<const ExprStmt &>(s).expr, inConstContext); break;
+    case StmtKind::If:      expr(static_cast<const IfStmt &>(s).cond, inConstContext); break;
     case StmtKind::While:
-    case StmtKind::DoWhile: {
-        auto &ws = static_cast<const WhileStmt &>(s);
-        if (ws.cond) checkExprForConstevalCalls(*ws.cond, inConstContext);
-        if (ws.body) checkStmtForConstevalCalls(*ws.body, inConstContext);
+    case StmtKind::DoWhile: expr(static_cast<const WhileStmt &>(s).cond, inConstContext); break;
+    case StmtKind::For:
+        expr(static_cast<const ForStmt &>(s).cond, inConstContext);
+        expr(static_cast<const ForStmt &>(s).incr, inConstContext);
         break;
-    }
-    case StmtKind::For: {
-        auto &fs = static_cast<const ForStmt &>(s);
-        if (fs.init) checkStmtForConstevalCalls(*fs.init, inConstContext);
-        if (fs.cond) checkExprForConstevalCalls(*fs.cond, inConstContext);
-        if (fs.incr) checkExprForConstevalCalls(*fs.incr, inConstContext);
-        if (fs.body) checkStmtForConstevalCalls(*fs.body, inConstContext);
-        break;
-    }
-    case StmtKind::Return: {
-        auto &rs = static_cast<const ReturnStmt &>(s);
-        if (rs.value) checkExprForConstevalCalls(*rs.value, inConstContext);
-        break;
-    }
-    case StmtKind::VarDecl: {
-        auto &vd = static_cast<const VarDeclStmt &>(s);
-        if (vd.init) checkExprForConstevalCalls(*vd.init, inConstContext);
-        break;
-    }
-    case StmtKind::MultiVarDecl: {
-        auto &mv = static_cast<const MultiVarDeclStmt &>(s);
-        for (auto &d : mv.decls) checkStmtForConstevalCalls(*d, inConstContext);
-        break;
-    }
-    case StmtKind::Switch: {
-        auto &sw = static_cast<const SwitchStmt &>(s);
-        if (sw.controlling) checkExprForConstevalCalls(*sw.controlling, inConstContext);
-        for (auto &c : sw.cases)
-            for (auto &stmt : c.body) checkStmtForConstevalCalls(*stmt, inConstContext);
-        break;
-    }
-    case StmtKind::Unsafe: {
+    case StmtKind::Return:  expr(static_cast<const ReturnStmt &>(s).value, inConstContext); break;
+    case StmtKind::VarDecl: expr(static_cast<const VarDeclStmt &>(s).init, inConstContext); break;
+    case StmtKind::Switch:  expr(static_cast<const SwitchStmt &>(s).controlling, inConstContext); break;
+    case StmtKind::Match:   expr(static_cast<const MatchStmt &>(s).subject, inConstContext); break;
+    // These conditions are always evaluated at compile time.
+    case StmtKind::StaticAssert: expr(static_cast<const StaticAssertStmt &>(s).cond, true); break;
+    case StmtKind::IfConst: expr(static_cast<const IfConstStmt &>(s).cond, true); break;
+    case StmtKind::Unsafe:
         if (inConstContext) {
             diag_.error(s.loc, "unsafe block is not allowed in const/consteval context");
+            return;
         }
         break;
+    default: break;
     }
-    case StmtKind::StaticAssert: {
-        auto &sa = static_cast<const StaticAssertStmt &>(s);
-        if (sa.cond) checkExprForConstevalCalls(*sa.cond, true); // always const ctx
-        break;
-    }
-    default:
-        break;
-    }
+    forEachChildStmt(const_cast<Stmt &>(s), [&](Stmt &c) { checkStmtForConstevalCalls(c, inConstContext); });
 }
 
 void ConstEvalEngine::checkExprForConstevalCalls(const Expr &e,
@@ -781,6 +678,37 @@ void ConstEvalEngine::checkExprForConstevalCalls(const Expr &e,
         if (ae.rhs) checkExprForConstevalCalls(*ae.rhs, inConstContext);
         break;
     }
+    case ExprKind::Cast: {
+        auto &c = static_cast<const CastExpr &>(e);
+        if (c.operand) checkExprForConstevalCalls(*c.operand, inConstContext);
+        break;
+    }
+    case ExprKind::AddrOf:
+    case ExprKind::Deref: {
+        auto &ue = static_cast<const UnaryExpr &>(e);
+        if (ue.operand) checkExprForConstevalCalls(*ue.operand, inConstContext);
+        break;
+    }
+    case ExprKind::Subscript: {
+        auto &se = static_cast<const SubscriptExpr &>(e);
+        if (se.base)  checkExprForConstevalCalls(*se.base, inConstContext);
+        if (se.index) checkExprForConstevalCalls(*se.index, inConstContext);
+        break;
+    }
+    case ExprKind::Member:
+    case ExprKind::Arrow: {
+        auto &me = static_cast<const MemberExpr &>(e);
+        if (me.base) checkExprForConstevalCalls(*me.base, inConstContext);
+        break;
+    }
+    case ExprKind::Compound:
+        for (auto &i : static_cast<const CompoundInitExpr &>(e).inits)
+            if (i) checkExprForConstevalCalls(*i, inConstContext);
+        break;
+    case ExprKind::TupleLit:
+        for (auto &i : static_cast<const TupleLitExpr &>(e).elements)
+            if (i) checkExprForConstevalCalls(*i, inConstContext);
+        break;
     default:
         break;
     }

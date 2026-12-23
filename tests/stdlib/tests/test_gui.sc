@@ -12,6 +12,13 @@
 #include <std/gui/gui_font.h>
 #include <std/gui/gui_widget.h>
 
+// Where the test's files go: the working directory's build/ on Windows.
+#if defined(_WIN32)
+#define TMP_ "build/"
+#else
+#define TMP_ "/tmp/"
+#endif
+
 static struct GuiWindow make_win(int w, int h) {
     return GuiWindow::offscreen(w, h);
 }
@@ -314,7 +321,7 @@ void t_font() {
     ASSERT_EQ(f.get_bit(66, 2, 3), 0);
     ASSERT_EQ(f.text_width("AB", 2), 20);
     ASSERT_EQ(f.text_height(2), 14);
-    const &char path = "/tmp/safec_std_test_font.scxf";
+    const &char path = TMP_ "safec_std_test_font.scxf";
     ASSERT_TRUE(f.save(path));
     struct GuiFont g;
     ASSERT_TRUE(g.load(path));

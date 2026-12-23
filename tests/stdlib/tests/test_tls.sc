@@ -32,9 +32,20 @@
 
 extern int printf(const char* f, ...);
 extern int sprintf(char* b, const char* f, ...);
+#if defined(_WIN32)
+extern int _putenv_s(const char* name, const char* value);
+static int setenv(const char* name, const char* value, int overwrite) { unsafe { return _putenv_s(name, value); } }
+static int unsetenv(const char* name) { unsafe { return _putenv_s(name, ""); } }
+#else
 extern int setenv(const char* name, const char* value, int overwrite);
 extern int unsetenv(const char* name);
+#endif
+#if defined(_WIN32)
+extern int closesocket(unsigned long long fd);
+static int close(int fd) { unsafe { return closesocket((unsigned long long)fd); } }   // only sockets here
+#else
 extern int close(int fd);
+#endif
 
 #define FX "fixtures/tls/"
 // The OpenSSL backend, by name (TLS_BACKEND_OS is another library on
@@ -206,6 +217,7 @@ void t_x509() {
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "test.example"), 0);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.0.0.1"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.0.0.2"), 0);
+        ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.1"), 0);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "::1"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "[0:0::1]"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "::2"), 0);
@@ -310,7 +322,11 @@ void t_config() {
         ASSERT_STR_EQ(tls_impl_name(TLS_IMPL_SAFEC), "safec");
         ASSERT_STR_EQ(tls_error_name(TLS_ERR_CERT_HOSTNAME), "certificate name mismatch");
         ASSERT_EQ(tls_backend_available(TLS_IMPL_SAFEC), 1);
+#if defined(_WIN32)
+        ASSERT_EQ(tls_backend_available(TLS_IMPL_SCHANNEL), 1);
+#else
         ASSERT_EQ(tls_backend_available(TLS_IMPL_SCHANNEL), 0);
+#endif
         ASSERT_TRUE(tls_name_is_ip_("10.0.0.1"));
         ASSERT_TRUE(tls_name_is_ip_("fe80::1"));
         ASSERT_FALSE(tls_name_is_ip_("example.com"));
@@ -319,7 +335,12 @@ void t_config() {
         printf("    libssl %s; default backend: %s\n", os ? "loads" : "not found", tls_impl_name(tls_default_impl()));
         setenv("SAFEC_TLS", "safec", 1);
         ASSERT_EQ(tls_default_impl(), TLS_IMPL_SAFEC);
-#if !defined(__APPLE__)
+#if defined(_WIN32)
+        setenv("SAFEC_TLS", "os", 1);
+        ASSERT_EQ(tls_default_impl(), TLS_IMPL_SCHANNEL);
+        unsetenv("SAFEC_TLS");
+        ASSERT_EQ(tls_default_impl(), TLS_IMPL_SCHANNEL);
+#elif !defined(__APPLE__)
         setenv("SAFEC_TLS", "os", 1);
         ASSERT_EQ(tls_default_impl(), TLS_IMPL_OPENSSL);
         unsetenv("SAFEC_TLS");
@@ -353,6 +374,7 @@ static int g_srv_conns = 0;
 static int g_srv_ready = 0;
 static int g_srv_failures = 0;
 
+static int g_srv_hold = 0;    // the server accepts, but says nothing until this is 0
 static ?&int run_tls_server(?&int arg) {
     unsafe {
         int lfd = tcp_listen_nb((unsigned short)0);
@@ -367,6 +389,7 @@ static ?&int run_tls_server(?&int arg) {
             n = n + 1;
             fd_set_blocking(fd);
             sock_set_io_timeout(fd, 10000);
+            while (g_srv_hold != 0) { thread_sleep_ms(1UL); }
             struct Result<TlsStream, TlsError> r = g_acc.accept(fd);
             if (!r.ok()) {
                 printf("      server: %s\n", r.error.message);
@@ -513,6 +536,7 @@ void t_loopback_safec() {
 
 void t_nonblocking() {
     unsafe {
+        g_srv_hold = 1;
         ASSERT_TRUE(start_server("chain-ec.pem", "leaf-ec.key", TLS_BACKEND_SAFEC, 0, 1));
         struct TlsConfig cfg = TlsConfig::new();
         cfg.backend = TLS_BACKEND_SAFEC;
@@ -524,18 +548,17 @@ void t_nonblocking() {
         struct Result<TlsStream, TlsError> r = TlsStream::client(fd, "localhost", &cfg);
         ASSERT_TRUE(r.ok());
         struct TlsStream t = r.unwrap();
-        int wants = 0;
-        int h = TLS_WANT_READ;
+        int h = t.handshake();
+        g_srv_hold = 0;
+        ASSERT_EQ(h, TLS_WANT_READ);   // the server has said nothing yet
         int spins = 0;
         while (spins < 5000) {
             h = t.handshake();
             if (h != TLS_WANT_READ && h != TLS_WANT_WRITE) break;
-            wants = wants + 1;
             thread_sleep_ms(1UL);
             spins = spins + 1;
         }
         ASSERT_EQ(h, 0);
-        ASSERT_TRUE(wants > 0);   // the socket did make us wait
         ASSERT_EQ(t.version(), TLS_VERSION_1_3);
         const &char req = "GET / HTTP/1.0\r\n\r\n";
         long long w = TLS_WANT_WRITE;
@@ -676,10 +699,11 @@ void t_openssl_s_server() {
     s_server_stop();
 }
 
+// perl for the time limit: macOS has no timeout(1).
 static int s_client(const &char extra, const &char expect) {
     unsafe {
         char cmd[1200];
-        sprintf(cmd, "cd " FX " && printf 'GET / HTTP/1.0\\r\\n\\r\\n' | timeout 10 openssl s_client -connect 127.0.0.1:%d "
+        sprintf(cmd, "cd " FX " && printf 'GET / HTTP/1.0\\r\\n\\r\\n' | perl -e 'alarm 10; exec @ARGV' openssl s_client -connect 127.0.0.1:%d "
                      "-servername localhost -CAfile root.pem -verify_return_error -verify_hostname localhost -quiet %s "
                      "2>/dev/null | grep -q '%s'", g_srv_port, extra, expect);
         return sys_system(cmd) == 0;
@@ -783,10 +807,17 @@ void t_https() {
             ASSERT_TRUE(fok);
             ASSERT_STR_EQ(r.body.as_ptr(), "posted body");
             r.free();
-            // a name the certificate doesn't have
+            // a name the certificate doesn't have (another spelling of
+            // 127.0.0.1: macOS has no 127.0.0.2 on its loopback interface,
+            // and "127.1" may not resolve on Windows)
+#if defined(_WIN32)
             sprintf(url, "https://127.0.0.2:%d/hello", (int)srv.port);
+#else
+            sprintf(url, "https://127.1:%d/hello", (int)srv.port);
+#endif
             r = http_fetch("GET", url, null, str_bytes(""), &o, null, &fok);
             ASSERT_FALSE(fok);
+            if (te.code != TLS_ERR_CERT_HOSTNAME) { printf("      %s: %d %s\n", url, te.code, te.message); }
             ASSERT_EQ(te.code, TLS_ERR_CERT_HOSTNAME);
             r.free();
             tc.free();
@@ -827,6 +858,7 @@ void t_wss_sse() {
         struct TlsConfig tc = TlsConfig::new();
         tc.use_system_roots = 0;
         tc.set_ca_file(FX "root.pem");
+        tc.min_version = TLS_VERSION_1_3;   // all the SafeC server speaks; SecureTransport can't
         char url[128];
         sprintf(url, "wss://localhost:%d/ws", (int)srv.port);
         int wok = 0;

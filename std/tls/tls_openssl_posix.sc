@@ -646,11 +646,15 @@ int tls_openssl_client_(&TlsStream s, const &char name, const &TlsConfig cfg) {
         if (cfg.verify_peer) {
             g_ossl_.ssl_set_verify(ssl, OSSL_VERIFY_PEER_, null);
             if (cfg.verify_hostname) {
-                if (ip) {
-                    g_ossl_.param_set_ip(g_ossl_.ssl_get0_param(ssl), (const char*)name);
-                } else {
+                // OpenSSL takes only full addresses: '127.1' is matched as a
+                // name. A name it refuses must not leave the check off.
+                if (!ip || g_ossl_.param_set_ip(g_ossl_.ssl_get0_param(ssl), (const char*)name) != 1) {
                     g_ossl_.param_set_hostflags(g_ossl_.ssl_get0_param(ssl), OSSL_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS_);
-                    g_ossl_.ssl_set1_host(ssl, (const char*)name);
+                    if (str_len(name) == 0UL || g_ossl_.ssl_set1_host(ssl, (const char*)name) != 1) {
+                        ossl_fail_(&s.err, TLS_ERR_CERT_HOSTNAME, "can't check the certificate against this host name");
+                        tls_openssl_free_(s);
+                        return TLS_ERR_CERT_HOSTNAME;
+                    }
                 }
             }
         } else {
