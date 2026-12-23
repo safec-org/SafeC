@@ -33,6 +33,7 @@ int g_main_fn = 0;
 
 int g_cur_fn = 0;
 int g_loop_depth = 0;
+int g_in_defer = 0;        // >0 inside a defer's body
 int g_cur_ret = 0;
 
 // method table: (struct def, name) → func

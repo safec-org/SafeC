@@ -424,6 +424,7 @@ void mf_pop(int s) { if (s >= 0) { g_mf_nsave = s; } }
 int g_tg_node[MF_TG];
 int g_tg_label[MF_TG];
 int g_tg_switch[MF_TG];
+int g_tg_df[MF_TG];     // defers pending where the target is
 int g_ntg = 0;
 int mf_slot_brk(int i) { return MF_D - 1 - 2 * i; }
 int mf_slot_cont(int i) { return MF_D - 2 - 2 * i; }
@@ -449,11 +450,14 @@ int mf_push_target(int node, int label, int is_switch) {
     g_tg_node[i] = node;
     g_tg_label[i] = label;
     g_tg_switch[i] = is_switch;
+    g_tg_df[i] = g_mfd_n;
     mf_slot_clear(mf_slot_brk(i));
     mf_slot_clear(mf_slot_cont(i));
     g_ntg = i + 1;
     return i;
 }
+
+void mf_run_defers(int from, int with_err);
 
 void mf_jump(int is_break, int label) {
     int i = g_ntg - 1;
@@ -465,6 +469,7 @@ void mf_jump(int is_break, int label) {
         else { ok = g_tg_switch[i] == 0; }
         if (ok == 1 && is_break == 0 && g_tg_switch[i] == 1) { ok = 0; }
         if (ok == 1) {
+            mf_run_defers(g_tg_df[i], 0);
             if (is_break == 1) { mf_join_into(mf_slot_brk(i)); } else { mf_join_into(mf_slot_cont(i)); }
             g_mf_live = 0;
             return;
@@ -476,6 +481,8 @@ void mf_jump(int is_break, int label) {
 
 // goto labels: the state reaching each one (from gotos), in its own slot
 int g_ml_node[MF_LB];
+int g_ml_df[MF_LB];     // defers pending at the label
+int g_ml_nd = 0;        // while collecting: defers pending so far
 int g_ml_n = 0;
 int mf_slot_label(int i) { return MF_SL + i; }
 int mf_slot_entry() { return MF_SL + MF_LB; }
@@ -484,12 +491,15 @@ void mf_collect_labels(int s) {
     if (s == 0) { return; }
     int k = g_node[s].kind;
     if (k == S_LABEL) {
-        if (g_ml_n < MF_LB) { g_ml_node[g_ml_n] = s; g_ml_n = g_ml_n + 1; }
+        if (g_ml_n < MF_LB) { g_ml_node[g_ml_n] = s; g_ml_df[g_ml_n] = g_ml_nd; g_ml_n = g_ml_n + 1; }
         mf_collect_labels(g_node[s].a);
     } else if (k == S_BLOCK || k == S_MULTI) {
         int i = 0;
+        int nd = g_ml_nd;
         while (i < g_node[s].nlist) { mf_collect_labels(g_list[g_node[s].list + i]); i = i + 1; }
-    } else if (k == S_IF) { mf_collect_labels(g_node[s].b); mf_collect_labels(g_node[s].c); }
+        g_ml_nd = nd;
+    } else if (k == S_DEFER) { g_ml_nd = g_ml_nd + 1; }
+    else if (k == S_IF) { mf_collect_labels(g_node[s].b); mf_collect_labels(g_node[s].c); }
     else if (k == S_WHILE || k == S_DO) { mf_collect_labels(g_node[s].b); }
     else if (k == S_FOR) { mf_collect_labels(g_node[s].d); }
     else if (k == S_UNSAFE) { mf_collect_labels(g_node[s].a); }
@@ -1640,7 +1650,7 @@ void mf_stmt(int s) {
     }
     if (k == S_GOTO) {
         int li = mf_label_index(g_node[s].sid);
-        if (li >= 0) { mf_join_into(mf_slot_label(li)); }
+        if (li >= 0) { mf_run_defers(g_ml_df[li], 0); mf_join_into(mf_slot_label(li)); }
         g_mf_live = 0;
         return;
     }
@@ -1673,6 +1683,7 @@ void memflow_function(int f) {
     g_mfd_n = 0;
     g_mf_rkind = -1;
     g_ml_n = 0;
+    g_ml_nd = 0;
     mf_collect_labels(body);
     if (g_ml_n == 0) {
         mf_stmt(body);

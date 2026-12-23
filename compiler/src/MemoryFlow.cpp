@@ -42,7 +42,8 @@
 //    into the states where it is true and false, through '&&', '||', '!',
 //    ',' and constants), break/continue/goto/
 //    return/'try' carry their state to their targets, defers run where
-//    CodeGen runs them (at each return, in reverse registration order), and
+//    CodeGen runs them (wherever control leaves their block, in reverse
+//    order), and
 //    each loop (and a function with labels) is iterated until its head state
 //    stops growing. Diagnostics are only collected on the final pass over
 //    a converged loop, so every report is against the fixpoint.
@@ -416,10 +417,8 @@ private:
     struct Target { std::string label; bool isSwitch; State brk, cont; size_t depth = 0; };
     std::vector<Target> targets_;
     std::map<std::string, State> labels_;
-    std::vector<std::pair<int, const DeferStmt *>> defers_;   // (preorder index, stmt)
-    std::unordered_map<const Stmt *, int> order_;
-    std::unordered_map<const Stmt *, int> blockEnd_;   // a block's last preorder index
-    int curPos_ = 0;
+    struct Pending { const DeferStmt *ds; int unsafe; };   // unsafe_ where it was written
+    std::vector<Pending> defers_;   // of the blocks being walked, innermost last
     int inDefer_ = 0;
     std::vector<std::pair<std::string, int>> binds_;
     int retObj_ = -1;
@@ -515,11 +514,10 @@ private:
         TypePtr ty;
         std::string name;
         SourceLocation decl;
-        const VarDecl *vd = nullptr;
         bool pseudo = false;   // *self of a destructor ('consume' method)
     };
     std::unordered_map<int, OwnVar> ownVars_;
-    struct Frame { const Stmt *s; std::vector<int> objs; std::vector<int> locals; };
+    struct Frame { const Stmt *s; std::vector<int> objs; std::vector<int> locals; size_t defers = 0; };   // defers: how many were pending outside it
     // Scoped threads: the referents lent to each (State::lent) and where.
     struct SpawnInfo { SourceLocation loc; bool mut; bool sync; };   // sync: a synchronized type, still usable here
     std::unordered_map<int, SpawnInfo> spawns_;               // token -> spawn site
@@ -533,7 +531,6 @@ private:
     std::vector<Frame> frames_;
     std::vector<const Expr *> pending_;                 // must-drop temporaries not yet consumed
     std::map<OwnKey, SourceLocation> goneAt_;           // where a slot was last dropped/moved
-    std::vector<std::set<const VarDecl *>> deferVars_;  // parallel to defers_: variables each defer names
     std::unordered_map<std::string, std::set<const Stmt *>> labelScopes_; // label -> enclosing blocks
     bool isDtor_ = false;          // fn_ is drop() or a 'consume' method
     bool refDropReported_ = false;
@@ -546,8 +543,7 @@ private:
     bool mustDrop(const TypePtr &t) const;
     bool tracked(int obj) const { return ownVars_.count(obj) != 0; }
     void ownLeaves(const TypePtr &t, const std::string &path, std::vector<std::string> &out, int depth = 0);
-    void ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name,
-                    const VarDecl *vd);
+    void ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name);
     std::vector<std::map<OwnKey, uint8_t>::iterator> ownOverlap(int obj, const std::string &path);
     void ownUse(const std::vector<CellRef> &cells, SourceLocation loc, bool write);
     void ownMove(Expr &e, const EV &v, uint8_t kind);
@@ -559,8 +555,10 @@ private:
     void ownFlush();
     void ownExitFrame(const Frame &f, SourceLocation loc, const char *how);
     void ownExitAbove(size_t depth, SourceLocation loc, const char *how);
-    void ownExitForGoto(const std::string &label, SourceLocation loc);
-    bool keptByDefer(int obj) const;
+    void ownExitForGoto(const GotoStmt &gs);
+    void pushFrame(const Stmt *s) { frames_.push_back({s, {}, {}, defers_.size()}); }
+    void popFrame() { defers_.resize(frames_.back().defers); frames_.pop_back(); }
+    void runDefers(size_t from, size_t to, bool isError);
     std::string ownDesc(int obj, const std::string &path) const;
     std::string danglingIn(const VSet &v) const;
     bool ownCheckVal(const Expr &e, const VSet &v);
@@ -1310,9 +1308,7 @@ void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string
     uint8_t b = vsBits(v);
     if (!b) return;
     if (b & kScope) {
-        // A defer runs at the function's end, where every local still has
-        // its storage.
-        if (inDefer_ || (rt && drv_.hadErrors)) return;
+        if (rt && drv_.hadErrors) return;
         std::string var = "a local variable";
         for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
         report(e.loc, "use of " + (form == 0 ? "'" + name + "'" : std::string("a value read through ") +
@@ -1776,7 +1772,7 @@ EV Walker::rval(Expr &e) {
         for (auto &arm : me.arms) {
             cur_ = base;
             size_t nb = binds_.size();
-            frames_.push_back({nullptr, {}, {}});
+            pushFrame(nullptr);
             for (auto &p : arm.patterns) {
                 bindPattern(p, subj, me.subject->type);
                 if (moving) ownBind(p, me.subject->loc);
@@ -1791,7 +1787,7 @@ EV Walker::rval(Expr &e) {
                 }
             }
             ownExitFrame(frames_.back(), arm.value ? arm.value->loc : e.loc, "at the end of its match arm");
-            frames_.pop_back();
+            popFrame();
             binds_.resize(nb);
             acc = join(acc, cur_);
         }
@@ -2686,24 +2682,20 @@ std::string Walker::ownDesc(int obj, const std::string &path) const {
     return n + p;
 }
 
-void Walker::ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name,
-                        const VarDecl *vd) {
+void Walker::ownDeclare(int obj, const TypePtr &ty, bool init, SourceLocation loc, const std::string &name) {
     if (!mustDrop(ty)) return;
     OwnVar &ov = ownVars_[obj];
     ov.ty = ty;
     ov.name = name;
     ov.decl = loc;
-    ov.vd = vd;
     std::vector<std::string> leaves;
     ownLeaves(ty, "", leaves);
-    // Still live from an earlier iteration: its scope end kept it for a
-    // defer, which only runs when the function returns.
+    // Still live here: a goto within its block jumped back over it.
     for (auto &l : leaves) {
         auto it = cur_.own.find({obj, l});
         if (it != cur_.own.end() && (it->second & kOLive))
-            reportN(loc, "'" + ownDesc(obj, l) + "' from the previous iteration is still live here: the "
-                         "'defer' that drops it only runs when the function returns, so every iteration "
-                         "but the last leaks it; drop it inside the loop instead",
+            reportN(loc, "'" + ownDesc(obj, l) + "' is still live where a 'goto' jumps back over its "
+                         "declaration, so the value it had leaks; drop it before the goto",
                     {});
     }
     for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
@@ -2956,14 +2948,6 @@ void Walker::ownFlush() {
     pending_.clear();
 }
 
-bool Walker::keptByDefer(int obj) const {
-    auto ov = ownVars_.find(obj);
-    if (ov == ownVars_.end() || !ov->second.vd) return false;
-    for (size_t i = 0; i < defers_.size(); ++i)
-        if (defers_[i].first < curPos_ && deferVars_[i].count(ov->second.vd)) return true;
-    return false;
-}
-
 void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
     // CodeGen joins the function's scoped threads when it returns, before
     // the function body's own locals are gone.
@@ -2971,7 +2955,6 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
         for (int obj : f.locals) lendExit(obj, loc);
     if (f.s != fn_.body.get() && cur_.live) scopeEnd(f.locals);
     for (int obj : f.objs) {
-        bool keep = keptByDefer(obj);
         bool haveLive = false, haveMixed = false;
         std::string live, mixed;
         for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj; ++it) {
@@ -2979,7 +2962,7 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
             if (it->second & kOGone) { if (!haveMixed) { haveMixed = true; mixed = it->first.second; } }
             else if (!haveLive) { haveLive = true; live = it->first.second; }
         }
-        if (!keep && cur_.live && (haveLive || haveMixed)) {
+        if (cur_.live && (haveLive || haveMixed)) {
             auto &ov = ownVars_[obj];
             bool isMixed = !haveLive;
             std::string path = isMixed ? mixed : live;
@@ -2994,23 +2977,29 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
                       ": drop it, or move it somewhere that owns it";
             reportN(loc, msg, {{ov.decl, "'" + ov.name + "' declared here"}});
         }
-        if (!keep)
-            for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
-                it = cur_.own.erase(it);
+        for (auto it = cur_.own.lower_bound({obj, ""}); it != cur_.own.end() && it->first.first == obj;)
+            it = cur_.own.erase(it);
     }
 }
 
 void Walker::ownExitAbove(size_t depth, SourceLocation loc, const char *how) {
-    for (size_t i = frames_.size(); i-- > depth;) ownExitFrame(frames_[i], loc, how);
+    size_t to = defers_.size();
+    for (size_t i = frames_.size(); i-- > depth && cur_.live;) {
+        runDefers(frames_[i].defers, to, false);
+        to = frames_[i].defers;
+        ownExitFrame(frames_[i], loc, how);
+    }
 }
 
-void Walker::ownExitForGoto(const std::string &label, SourceLocation loc) {
-    auto it = labelScopes_.find(label);
+void Walker::ownExitForGoto(const GotoStmt &gs) {
+    auto it = labelScopes_.find(gs.label);
     if (it == labelScopes_.end()) return;
-    for (size_t i = frames_.size(); i-- > 0;) {
-        if (frames_[i].s && it->second.count(frames_[i].s)) break;
-        ownExitFrame(frames_[i], loc, "when 'goto' leaves its scope");
-    }
+    size_t depth = frames_.size();
+    while (depth > 0 && !(frames_[depth - 1].s && it->second.count(frames_[depth - 1].s))) --depth;
+    size_t to = depth < frames_.size() ? frames_[depth].defers : defers_.size();
+    ownExitAbove(depth, gs.loc, "when 'goto' leaves its scope");
+    // Jumping back over a defer in the label's own block runs it too.
+    if (cur_.live) runDefers((size_t)gs.deferDepth, to, false);
 }
 
 std::string Walker::danglingIn(const VSet &v) const {
@@ -3065,17 +3054,13 @@ int Walker::ownToken(const Expr &site, const std::vector<OwnKey> &owners) {
 // At each return (after the defers ran): every owned slot still in scope
 // must be gone.
 void Walker::ownEndFunction() {
-    // Every owned slot left, including ones a 'defer' was expected to drop.
     Frame all{nullptr, {}, {}};
     for (auto &kv : cur_.own) {
         auto ov = ownVars_.find(kv.first.first);
         if (ov == ownVars_.end() || ov->second.pseudo) continue;
         if (all.objs.empty() || all.objs.back() != kv.first.first) all.objs.push_back(kv.first.first);
     }
-    int saved = curPos_;
-    curPos_ = -1;   // no defer is pending any more
     ownExitFrame(all, endLoc_, "when the function returns");
-    curPos_ = saved;
 }
 
 
@@ -3105,7 +3090,7 @@ bool Walker::ownMatchSubject(Expr *subject, const EV &subj, const std::vector<co
 
 void Walker::ownBind(const MatchPattern &p, SourceLocation loc) {
     if (p.bindName.empty() || !p.payloadType || !mustDrop(p.payloadType) || binds_.empty()) return;
-    ownDeclare(binds_.back().second, p.payloadType, true, loc, p.bindName, nullptr);
+    ownDeclare(binds_.back().second, p.payloadType, true, loc, p.bindName);
 }
 
 
@@ -3284,20 +3269,31 @@ void Walker::jumpTo(bool isBreak, const std::string &label, SourceLocation loc) 
     }
 }
 
+// Runs the pending defers [from, to), newest first; they stay registered
+// for the other ways out of their blocks (see popFrame).
+void Walker::runDefers(size_t from, size_t to, bool isError) {
+    to = std::min(to, defers_.size());   // a jump out of a defer (an error) finds fewer
+    if (from >= to) return;
+    auto pending = defers_;
+    int savedUnsafe = unsafe_;
+    ++inDefer_;
+    for (size_t i = to; i-- > from && cur_.live;) {
+        if (pending[i].ds->isErrDefer && !isError) continue;
+        defers_.resize(i);   // its body sees only the ones before it
+        unsafe_ = pending[i].unsafe;
+        if (pending[i].ds->body) stmt(*pending[i].ds->body);
+        defers_ = pending;
+    }
+    --inDefer_;
+    unsafe_ = savedUnsafe;
+    ownFlush();
+}
+
 void Walker::doReturn(bool isError) {
     if (inDefer_) { cur_.live = false; return; }
     ownFlush();
     State saved = cur_;
-    ++inDefer_;
-    for (size_t i = defers_.size(); i-- > 0;) {
-        if (defers_[i].first >= curPos_) continue;
-        const DeferStmt *ds = defers_[i].second;
-        if (ds->isErrDefer && !isError) continue;
-        int savedPos = curPos_;
-        if (ds->body) stmt(*ds->body);
-        curPos_ = savedPos;
-    }
-    --inDefer_;
+    runDefers(0, defers_.size(), isError);
     if (cur_.live) { ownFlush(); escapeCheck(endLoc_); ownEndFunction(); }
     cur_.lent.clear();   // CodeGen joins every scoped thread on the way out
     exit_ = join(exit_, cur_);
@@ -3362,23 +3358,17 @@ void Walker::loop(const Stmt &s, Expr *cond, Stmt *body, Expr *incr, bool doWhil
 
 void Walker::stmt(Stmt &s) {
     if (s.kind != StmtKind::Compound) { ownFlush(); dropTemps(cur_); }
-    int savedPos = curPos_;
-    auto po = order_.find(&s);
-    if (po != order_.end()) curPos_ = po->second;
     switch (s.kind) {
     case StmtKind::Compound: {
         auto &cs = static_cast<CompoundStmt &>(s);
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         for (auto &c : cs.body) if (c) stmt(*c);
         if (cur_.live) {
             ownFlush();
-            int saved = curPos_;
-            auto be = blockEnd_.find(&s);
-            if (be != blockEnd_.end()) curPos_ = be->second + 1;
-            ownExitFrame(frames_.back(), cs.endLoc, "at the end of its scope");
-            curPos_ = saved;
+            runDefers(frames_.back().defers, defers_.size(), false);
+            if (cur_.live) ownExitFrame(frames_.back(), cs.endLoc, "at the end of its scope");
         }
-        frames_.pop_back();
+        popFrame();
         break;
     }
     case StmtKind::Expr: {
@@ -3420,11 +3410,11 @@ void Walker::stmt(Stmt &s) {
     }
     case StmtKind::For: {
         auto &fs = static_cast<ForStmt &>(s);
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         if (fs.init) stmt(*fs.init);
         loop(s, fs.cond.get(), fs.body.get(), fs.incr.get(), false, fs.label);
         if (cur_.live) ownExitFrame(frames_.back(), fs.body ? fs.body->loc : s.loc, "after its loop");
-        frames_.pop_back();
+        popFrame();
         break;
     }
     case StmtKind::Return: {
@@ -3455,7 +3445,7 @@ void Walker::stmt(Stmt &s) {
         auto &gs = static_cast<GotoStmt &>(s);
         if (cur_.live) {
             ownFlush();
-            ownExitForGoto(gs.label, gs.loc);
+            ownExitForGoto(gs);
             labels_[gs.label] = join(labels_[gs.label], cur_);
             cur_.live = false;
         }
@@ -3475,7 +3465,7 @@ void Walker::stmt(Stmt &s) {
         if (objs_[o].kind == OK::Global) break;   // a static local's initializer is a constant
         clearSubtree(o, "");
         if (vs.init) writeInit({{o, ""}}, *vs.init, vs.resolvedType);
-        if (cur_.live) ownDeclare(o, vs.resolvedType, vs.init != nullptr, vs.loc, vs.name, vs.decl);
+        if (cur_.live) ownDeclare(o, vs.resolvedType, vs.init != nullptr, vs.loc, vs.name);
         locals_[o] = {vs.name, vs.loc};
         if (!frames_.empty()) frames_.back().locals.push_back(o);
         if (vs.init) {
@@ -3495,7 +3485,8 @@ void Walker::stmt(Stmt &s) {
         --unsafe_;
         break;
     case StmtKind::Defer:
-        break;   // registered up front; runs at each return (see doReturn)
+        if (cur_.live || !labelScopes_.empty()) defers_.push_back({static_cast<DeferStmt *>(&s), unsafe_});
+        break;
     case StmtKind::Match: {
         auto &ms = static_cast<MatchStmt &>(s);
         EV subj = cur_.live && ms.subject ? rval(*ms.subject) : EV{};
@@ -3509,7 +3500,7 @@ void Walker::stmt(Stmt &s) {
         for (auto &arm : ms.arms) {
             cur_ = base;
             size_t nb = binds_.size();
-            frames_.push_back({nullptr, {}, {}});
+            pushFrame(nullptr);
             for (auto &p : arm.patterns) {
                 if (p.kind == PatternKind::Wildcard && p.ident.empty()) exhaustive = true;
                 if (p.resolvedTag == 0) sawNone = true;
@@ -3519,7 +3510,7 @@ void Walker::stmt(Stmt &s) {
             }
             if (arm.body) stmt(*arm.body);
             if (cur_.live) ownExitFrame(frames_.back(), arm.body ? arm.body->loc : s.loc, "at the end of its match arm");
-            frames_.pop_back();
+            popFrame();
             binds_.resize(nb);
             acc = join(acc, cur_);
         }
@@ -3536,18 +3527,21 @@ void Walker::stmt(Stmt &s) {
         State dispatch = cur_;
         bool hasDefault = false;
         targets_.push_back({"", true, State{}, State{}, frames_.size()});
-        frames_.push_back({&s, {}, {}});
+        pushFrame(&s);
         State fall;
         for (auto &c : sw.cases) {
             if (c.isDefault) hasDefault = true;
             cur_ = join(dispatch, fall);
+            size_t mark = defers_.size();
             for (auto &b : c.body) if (b) stmt(*b);
+            if (cur_.live) runDefers(mark, defers_.size(), false);
+            defers_.resize(mark);
             fall = cur_;
         }
         cur_ = fall;
         if (cur_.live) ownExitFrame(frames_.back(), s.loc, "at the end of the switch");
         fall = cur_;
-        frames_.pop_back();
+        popFrame();
         State out = join(fall, targets_.back().brk);
         targets_.pop_back();
         cur_ = hasDefault ? out : join(out, dispatch);
@@ -3566,7 +3560,6 @@ void Walker::stmt(Stmt &s) {
     }
     default: break;
     }
-    curPos_ = savedPos;
 }
 
 void Walker::walkBody() {
@@ -3577,19 +3570,18 @@ void Walker::walkBody() {
     binds_.clear();
     frames_.clear();
     pending_.clear();
-    curPos_ = 0;
+    defers_.clear();
     // The function's own frame: by-value parameters of Drop type are owned
     // here; a destructor's *self is tracked for use after it was dropped.
-    frames_.push_back({fn_.body.get(), {}, {}});
+    pushFrame(fn_.body.get());
     for (size_t i = 0; i < fn_.paramVars.size() && i < fn_.params.size(); ++i) {
         const VarDecl *pv = fn_.paramVars[i];
         if (pv && mustDrop(fn_.params[i].type))
-            ownDeclare(varObj(pv), fn_.params[i].type, true, fn_.params[i].loc, fn_.params[i].name, pv);
+            ownDeclare(varObj(pv), fn_.params[i].type, true, fn_.params[i].loc, fn_.params[i].name);
     }
     if (isDtor_ && selfObj_ >= 0) cur_.own[{selfObj_, ""}] = kOLive;
     stmt(*fn_.body);
     if (cur_.live) {
-        curPos_ = 1 << 30;
         endLoc_ = fn_.body->endLoc;
         doReturn(false);
     }
@@ -3601,21 +3593,8 @@ void Walker::run() {
         if (fn_.paramVars[i]) paramIdx_[fn_.paramVars[i]] = (int)i;
     retObj_ = intern("R", objInfo(OK::Ret));
     trusted_ = trustedObj();
-    // Preorder statement numbering: a return runs exactly the defers
-    // registered textually before it (CodeGen's order).
-    int n = 0;
     bool hasLabels = false;
-    visitStmt(fn_.body.get(), [&](Stmt &s) {
-        order_[&s] = ++n;
-        if (s.kind == StmtKind::Defer) defers_.push_back({n, static_cast<DeferStmt *>(&s)});
-        if (s.kind == StmtKind::Label) hasLabels = true;
-    }, [](Expr &) {});
-    for (auto &kv : order_) {
-        if (kv.first->kind != StmtKind::Compound) continue;
-        int mx = kv.second;
-        visitStmt(const_cast<Stmt *>(kv.first), [&](Stmt &x) { auto o = order_.find(&x); if (o != order_.end()) mx = std::max(mx, o->second); }, [](Expr &) {});
-        blockEnd_[kv.first] = mx;
-    }
+    visitStmt(fn_.body.get(), [&](Stmt &s) { if (s.kind == StmtKind::Label) hasLabels = true; }, [](Expr &) {});
 
     // Each allocation site's outermost enclosing loop (see foldIteration).
     std::function<void(Stmt *, const Stmt *)> mapLoops = [&](Stmt *st, const Stmt *outer) {
@@ -3640,16 +3619,7 @@ void Walker::run() {
     };
     mapLoops(fn_.body.get(), nullptr);
 
-    // Ownership: what each defer names, each label's enclosing blocks, and
-    // whether this is a destructor (drop() or a 'consume' method).
-    for (auto &d : defers_) {
-        std::set<const VarDecl *> vars;
-        visitStmt(d.second->body.get(), [](Stmt &) {}, [&](Expr &e) {
-            if (e.kind == ExprKind::Ident && static_cast<IdentExpr &>(e).resolved)
-                vars.insert(static_cast<IdentExpr &>(e).resolved);
-        });
-        deferVars_.push_back(std::move(vars));
-    }
+    // Ownership: each label's enclosing blocks, and whether this is a destructor (drop() or a 'consume' method).
     {
         std::vector<const Stmt *> stack;
         std::function<void(Stmt *)> scan = [&](Stmt *st) {

@@ -9,6 +9,19 @@ release tags.
 
 ### Breaking
 
+- **A `defer` runs at the end of its block**, as documented, and wherever a
+  `break`, `continue`, `goto`, `return` or failing `try` leaves that block.
+  It ran when the function returned: also when its branch wasn't taken (so
+  it could free what was never allocated), and only once for a loop. An
+  `errdefer` covers a failing `try` in its own block. `malloc_defer(n)`
+  frees at the end of the block too. A `defer` inside an `if` that was meant
+  to run at the end of the function goes outside it, with the condition
+  inside: `defer { if (opened) close(fd); }`.
+- `if (c) defer f();` (also after `else`, a loop's head and in a match arm)
+  is an error, since `f()` would run right away. So are `return`, `goto`,
+  `try`, and a `break` or `continue` that leaves the `defer`'s body (`return`
+  there crashed the compiler), and a `goto` that jumps over a `defer` in
+  effect at its label.
 - **`static_assert` inside a function is evaluated.** It was ignored there,
   also in generic instances: `Chan<T>` with a `T` over 8 bytes compiled and
   overran its slots. A condition that isn't constant is an error.
@@ -70,6 +83,10 @@ release tags.
 
 ### Fixed
 
+- A static local inside a `defer` is one variable; each `return` had its own.
+- `malloc_defer` works directly in a `case` of a `switch`.
+- Comparing a `vec<T, N>` with a number or another vector type is an error; it
+  failed LLVM's verifier.
 - **std/tls: a digits-and-dots host that isn't a full IPv4 address
   (`https://127.1/`) skipped the certificate's name check** with the OpenSSL
   backend: any certificate from a trusted CA was accepted. It is an error

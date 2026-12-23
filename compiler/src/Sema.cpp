@@ -1969,15 +1969,33 @@ void Sema::checkDecl(Decl &d) {
 // block is fine as long as no declaration in scope at the label was
 // skipped -- what lets std/async's AWAIT resume inside a loop body, while
 // a local declared before an await point (instead of in the future's
-// state struct) is rejected here at compile time. Labels inside 'match'
-// arms are not goto targets at all (see collectLabels).
+// state struct) is rejected here at compile time. The same goes for a
+// 'defer' in effect at the label: it would run without its statement having
+// been reached. Labels inside 'match' arms are not goto targets at all (see
+// collectLabels). Also here: jumps out of a defer's body.
 void Sema::checkGotoJumps(FunctionDecl &fn) {
     if (!fn.body) return;
-    struct Site { const Stmt *at; std::string label; std::vector<const VarDeclStmt *> scope; };
-    std::vector<const VarDeclStmt *> scope;
-    std::map<std::string, std::vector<const VarDeclStmt *>> labelScope;
+    struct Site { GotoStmt *at; std::string label; std::vector<const Stmt *> scope; };
+    std::vector<const Stmt *> scope;
+    std::map<std::string, std::vector<const Stmt *>> labelScope;
     std::map<std::string, SourceLocation> labelLoc;
     std::vector<Site> gotos;
+    // Inside a defer's body: its loops and switches, the only targets a jump
+    // there may have (the body runs while its block is already being left).
+    const DeferStmt *inDefer = nullptr;
+    struct Target { std::string label; bool isSwitch; };
+    std::vector<Target> targets;
+    auto leavesDefer = [&](const Stmt &s, const char *what) {
+        diag_.error(s.loc, std::string("'") + what + "' can't leave the body of " +
+                           (inDefer->isErrDefer ? "an 'errdefer'" : "a 'defer'") +
+                           ", which runs while its block is already being left");
+    };
+    auto jump = [&](const Stmt &s, const std::string &label, bool isBreak) {
+        if (!inDefer) return;
+        for (auto &t : targets)
+            if (label.empty() ? isBreak || !t.isSwitch : t.label == label) return;
+        leavesDefer(s, isBreak ? "break" : "continue");
+    };
     std::function<void(Stmt &)> walk = [&](Stmt &s) {
         size_t mark = scope.size();
         switch (s.kind) {
@@ -2007,13 +2025,17 @@ void Sema::checkGotoJumps(FunctionDecl &fn) {
         }
         case StmtKind::While: case StmtKind::DoWhile: {
             auto &w = static_cast<WhileStmt &>(s);
+            targets.push_back({w.label, false});
             if (w.body) { walk(*w.body); scope.resize(mark); }
+            targets.pop_back();
             break;
         }
         case StmtKind::For: {
             auto &f = static_cast<ForStmt &>(s);
             if (f.init) walk(*f.init);
+            targets.push_back({f.label, false});
             if (f.body) walk(*f.body);
+            targets.pop_back();
             scope.resize(mark);
             break;
         }
@@ -2023,10 +2045,12 @@ void Sema::checkGotoJumps(FunctionDecl &fn) {
             break;
         }
         case StmtKind::Switch:
+            targets.push_back({"", true});
             for (auto &c : static_cast<SwitchStmt &>(s).cases) {
                 for (auto &sub : c.body) if (sub) walk(*sub);
                 scope.resize(mark);
             }
+            targets.pop_back();
             break;
         case StmtKind::Match:
             // Labels here aren't collected (not goto targets), but a goto
@@ -2049,17 +2073,46 @@ void Sema::checkGotoJumps(FunctionDecl &fn) {
             break;
         }
         case StmtKind::Goto:
-            gotos.push_back({&s, static_cast<GotoStmt &>(s).label, scope});
+            if (inDefer) { leavesDefer(s, "goto"); break; }
+            gotos.push_back({static_cast<GotoStmt *>(&s), static_cast<GotoStmt &>(s).label, scope});
             break;
+        case StmtKind::Return:
+            if (inDefer) leavesDefer(s, "return");
+            break;
+        case StmtKind::Break: jump(s, static_cast<BreakStmt &>(s).label, true); break;
+        case StmtKind::Continue: jump(s, static_cast<ContinueStmt &>(s).label, false); break;
+        case StmtKind::Defer: {
+            auto &ds = static_cast<DeferStmt &>(s);
+            auto *outer = inDefer;
+            auto outerTargets = std::move(targets);
+            targets.clear();
+            inDefer = &ds;
+            if (ds.body) walk(*ds.body);
+            inDefer = outer;
+            targets = std::move(outerTargets);
+            scope.resize(mark);
+            scope.push_back(&ds);
+            break;
+        }
         default: break;
         }
     };
     walk(*fn.body);
     for (auto &g : gotos) {
+        g.at->deferDepth = 0;
         auto it = labelScope.find(g.label);
         if (it == labelScope.end()) continue;   // undeclared: reported by checkStmt
-        for (const VarDeclStmt *vd : it->second) {
-            if (std::find(g.scope.begin(), g.scope.end(), vd) != g.scope.end()) continue;
+        for (const Stmt *in : it->second) {
+            if (in->kind == StmtKind::Defer) ++g.at->deferDepth;
+            if (std::find(g.scope.begin(), g.scope.end(), in) != g.scope.end()) continue;
+            if (in->kind == StmtKind::Defer) {
+                diag_.error(g.at->loc, "goto '" + g.label + "' jumps over the 'defer' at line " +
+                                       std::to_string(in->loc.line) +
+                                       ", which would still run at the end of the label's block; put the 'defer' "
+                                       "before the goto, or in a block that ends before the label");
+                break;
+            }
+            auto *vd = static_cast<const VarDeclStmt *>(in);
             diag_.error(g.at->loc, "goto '" + g.label + "' jumps over the declaration of '" + vd->name +
                                    "' (line " + std::to_string(vd->loc.line) +
                                    "), which is still in scope at the label but would never be initialized; "
@@ -2195,7 +2248,10 @@ void Sema::checkFunction(FunctionDecl &fn) {
     collectLabels(*fn.body);
     checkGotoJumps(fn);
 
+    int outerDefer = inDefer_;   // an instantiation is checked from inside its caller
+    inDefer_ = 0;
     checkCompound(*fn.body, fn);
+    inDefer_ = outerDefer;
     checkMissingReturn(fn);
 
     checkingPure_ = prevPure;
@@ -2355,9 +2411,10 @@ void Sema::checkStmt(Stmt &s, FunctionDecl &fn) {
     }
     case StmtKind::Defer: {
         auto &ds = static_cast<DeferStmt &>(s);
-        // Type-checked here; it runs at each return (see MemoryFlow.cpp's
-        // doReturn for how its frees/resets are ordered).
+        // Type-checked here; MemoryFlow's runDefers orders its frees/resets.
+        ++inDefer_;
         if (ds.body) checkStmt(*ds.body, fn);
+        --inDefer_;
         break;
     }
     case StmtKind::Match: {
@@ -2956,6 +3013,9 @@ TypePtr Sema::checkExpr(Expr &e) {
     case ExprKind::Try: {
         auto &te = static_cast<TryExpr &>(e);
         TypePtr innerTy = checkExpr(*te.inner);
+        if (inDefer_)
+            diag_.error(e.loc, "'try' can't be used in the body of a 'defer': it would return while the "
+                               "block is already being left; use 'match'");
         if (!innerTy || innerTy->kind != TypeKind::Optional) {
             if (innerTy && !innerTy->isError())
                 diag_.error(e.loc, "try: operand must be an optional type '?T', got '"
@@ -3692,8 +3752,13 @@ void Sema::checkComparable(BinaryExpr &e, const TypePtr &a, const TypePtr &b) {
             return;
         }
     }
-    if ((a->isFloat() && !b->isFloat() && b->kind != TypeKind::Vector) ||
-        (b->isFloat() && !a->isFloat() && a->kind != TypeKind::Vector))
+    if (a->kind == TypeKind::Vector || b->kind == TypeKind::Vector) {
+        if (!typeEqual(a, b))
+            diag_.error(e.loc, "vector comparison requires matching vector types: '" + a->str() + "' and '" +
+                               b->str() + "'");
+        return;
+    }
+    if (a->isFloat() != b->isFloat())
         diag_.error(e.loc, "implicit type conversion not allowed in SafeC: '" + a->str() + "' and '" +
                     b->str() + "' differ");
 }

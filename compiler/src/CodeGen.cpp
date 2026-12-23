@@ -969,12 +969,13 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
         collectGotoLabels(*stmt, env);
 
     // Generate body
-    genCompound(*fn.body, env);
+    // (not genCompound: the body's defers and the scoped threads' joins run
+    // together, below)
+    genStmtList(fn.body->body, env);
 
-    // Fallthrough to return block if not already terminated
-    // Emit deferred statements before branching (same as genReturn does for explicit return)
+    // Falling off the end returns
     if (!isTerminated(builder_.GetInsertBlock())) {
-        emitDefers(env, /*isErrorPath=*/false);
+        emitDefers(env, 0, DeferExit::Return);
         builder_.CreateBr(env.returnBB);
     }
 
@@ -1442,18 +1443,23 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
     case StmtKind::Unsafe:       genUnsafe(static_cast<UnsafeStmt &>(s), env);      break;
     case StmtKind::Break: {
         auto &bs = static_cast<BreakStmt &>(s);
-        auto *bb = env.breakBB(bs.label);
-        if (bb) builder_.CreateBr(bb);
+        if (auto *t = env.target(bs.label)) {
+            emitDefers(env, t->breakDefers, DeferExit::Jump);
+            builder_.CreateBr(t->breakBB);
+        }
         break;
     }
     case StmtKind::Continue: {
         auto &cs = static_cast<ContinueStmt &>(s);
-        auto *bb = env.continueBB(cs.label);
-        if (bb) builder_.CreateBr(bb);
+        auto *t = env.target(cs.label);
+        if (t && t->continueBB) {
+            emitDefers(env, t->continueDefers, DeferExit::Jump);
+            builder_.CreateBr(t->continueBB);
+        }
         break;
     }
     case StmtKind::Defer: {
-        // Register the defer body to be emitted at return/exit
+        // Emitted wherever control leaves this block (see emitDefers)
         auto &ds = static_cast<DeferStmt &>(s);
         env.deferList.push_back(&ds);
         env.deferLocals.push_back(env.locals);
@@ -1514,6 +1520,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
     }
     case StmtKind::Goto: {
         auto &gs = static_cast<GotoStmt &>(s);
+        emitDefers(env, (size_t)gs.deferDepth, DeferExit::Jump);
         auto it = env.gotoLabels.find(gs.label);
         if (it != env.gotoLabels.end()) {
             builder_.CreateBr(it->second);
@@ -1647,7 +1654,9 @@ void CodeGen::genCompound(CompoundStmt &s, FnEnv &env) {
     // (otherwise '{ int r = 1; } r = r + 1;' after the block would update
     // the inner 'r').
     auto outerLocals = env.locals;
+    size_t defers = env.deferList.size();
     genStmtList(s.body, env);
+    endDeferScope(env, defers);
     env.locals = std::move(outerLocals);
 }
 
@@ -1781,10 +1790,12 @@ void CodeGen::genSwitch(SwitchStmt &s, FnEnv &env) {
     // consume, so it keeps referring to whatever loop (if any) already
     // encloses this switch — matches real C's "switch doesn't establish
     // a continue target" rule.
-    env.pushLoop(exitBB, env.continueBB(), "");
+    env.pushSwitch(exitBB);
     for (size_t i = 0; i < s.cases.size(); ++i) {
         builder_.SetInsertPoint(blocks[i]);
+        size_t defers = env.deferList.size();
         genStmtList(s.cases[i].body, env);
+        endDeferScope(env, defers);
         if (!isTerminated(builder_.GetInsertBlock())) {
             auto *fallTo = (i + 1 < blocks.size()) ? blocks[i + 1] : exitBB;
             builder_.CreateBr(fallTo);
@@ -1875,8 +1886,8 @@ void CodeGen::genReturn(ReturnStmt &s, FnEnv &env) {
         val = coerceToOptional(val, s.value->type, env.fnDecl ? env.fnDecl->returnType : nullptr);
         builder_.CreateStore(val, env.returnSlot);
     }
-    // Emit deferred statements in LIFO order before branching to return block
-    emitDefers(env, /*isErrorPath=*/false);
+    // The value is stored first: a defer can't change what is returned
+    emitDefers(env, 0, DeferExit::Return);
     builder_.CreateBr(env.returnBB);
 }
 
@@ -1973,28 +1984,44 @@ void CodeGen::emitDropGlue(llvm::Value *addr, const TypePtr &t0, FnEnv &env, int
     }
 }
 
-void CodeGen::emitDefers(FnEnv &env, bool isErrorPath) {
+void CodeGen::emitDefers(FnEnv &env, size_t keep, DeferExit how) {
     // Walk registration positions newest-first: at position p, first join
     // any spawn_scoped threads started after the first p defers were
     // registered, then run defer p-1 — i.e. plain LIFO over both kinds.
-    for (size_t p = env.deferList.size() + 1; p-- > 0;) {
-        for (size_t j = env.scopedJoins.size(); j-- > 0;) {
-            if (env.scopedJoins[j].first != p) continue;
-            auto *slot = static_cast<llvm::AllocaInst *>(env.scopedJoins[j].second);
-            genThreadJoin(builder_.CreateLoad(slot->getAllocatedType(), slot, "scoped.h"), env);
-        }
-        if (p == 0) break;
+    // Scoped threads belong to the function, not to a block.
+    for (size_t p = env.deferList.size() + 1; p-- > keep;) {
+        if (how != DeferExit::Jump)
+            for (size_t j = env.scopedJoins.size(); j-- > 0;) {
+                if (env.scopedJoins[j].first != p) continue;
+                auto *slot = static_cast<llvm::AllocaInst *>(env.scopedJoins[j].second);
+                genThreadJoin(builder_.CreateLoad(slot->getAllocatedType(), slot, "scoped.h"), env);
+            }
+        if (p == keep) break;
         auto *ds = static_cast<DeferStmt *>(env.deferList[p - 1]);
-        // Normal exit: skip errdefers (they're for the error path only).
-        // Error exit: run everything — plain defers still owe their
-        // cleanup, on top of whatever errdefers add.
-        if (isErrorPath || !ds->isErrDefer) {
-            auto here = env.locals;
-            env.locals = env.deferLocals[p - 1];
-            genStmt(*ds->body, env);
-            env.locals = std::move(here);
-        }
+        // An errdefer is for the error path only; the error path owes the
+        // plain defers' cleanup too.
+        if (ds->isErrDefer && how != DeferExit::Error) continue;
+        // The body runs where the defer was written: with that place's
+        // bindings, and only the defers before it registered.
+        auto locals = env.locals;
+        auto defers = env.deferList;
+        auto deferLocals = env.deferLocals;
+        env.locals = deferLocals[p - 1];
+        env.deferList.resize(p - 1);
+        env.deferLocals.resize(p - 1);
+        genStmt(*ds->body, env);
+        env.locals = std::move(locals);
+        env.deferList = std::move(defers);
+        env.deferLocals = std::move(deferLocals);
     }
+}
+
+void CodeGen::endDeferScope(FnEnv &env, size_t keep) {
+    if (env.deferList.size() == keep) return;
+    if (!isTerminated(builder_.GetInsertBlock())) emitDefers(env, keep, DeferExit::Jump);
+    env.deferList.resize(keep);
+    env.deferLocals.resize(keep);
+    for (auto &j : env.scopedJoins) j.first = std::min(j.first, keep);
 }
 
 // ── Inline assembly codegen ──────────────────────────────────────────────────
@@ -2470,6 +2497,22 @@ llvm::Value *CodeGen::genFnEval(FnEvalExpr &e) {
     return genFunctionProto(*e.matchedMethod);
 }
 
+// Runs a static local's initializer the first time control gets here.
+void CodeGen::initStaticLocal(VarDeclStmt &s, llvm::GlobalVariable *gv, llvm::GlobalVariable *guard, FnEnv &env) {
+    auto *guardVal = builder_.CreateLoad(llvm::Type::getInt1Ty(ctx_),
+                                          guard, "guard");
+    auto *initBB = llvm::BasicBlock::Create(ctx_, "static.init", env.fn);
+    auto *contBB = llvm::BasicBlock::Create(ctx_, "static.cont", env.fn);
+    builder_.CreateCondBr(guardVal, contBB, initBB);
+    builder_.SetInsertPoint(initBB);
+    auto *val = genExpr(*s.init, env);
+    val = coerceToOptional(val, s.init->type, s.resolvedType ? s.resolvedType : s.declType);
+    builder_.CreateStore(val, gv, s.isVolatile);
+    builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_), guard);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+}
+
 void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
     auto typeToUse = s.resolvedType ? s.resolvedType : s.declType;
     // Function pointer types (fn RetType(Params)) must be stored as opaque ptr,
@@ -2480,6 +2523,12 @@ void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
 
     // ── Static local variables → module-level global with internal linkage ──
     if (s.isStatic) {
+        auto known = staticLocals_.find(&s);
+        if (known != staticLocals_.end()) {
+            globals_[s.name] = known->second.first;
+            if (s.init) initStaticLocal(s, known->second.first, known->second.second, env);
+            return;
+        }
         std::string globalName = env.fnDecl->name + "." + s.name;
         auto *gv = new llvm::GlobalVariable(
             *mod_, allocaTy, /*isConstant=*/false,
@@ -2498,18 +2547,10 @@ void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
                 *mod_, llvm::Type::getInt1Ty(ctx_), false,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantInt::getFalse(ctx_), guardName);
-            auto *guardVal = builder_.CreateLoad(llvm::Type::getInt1Ty(ctx_),
-                                                  guardGV, "guard");
-            auto *initBB = llvm::BasicBlock::Create(ctx_, "static.init", env.fn);
-            auto *contBB = llvm::BasicBlock::Create(ctx_, "static.cont", env.fn);
-            builder_.CreateCondBr(guardVal, contBB, initBB);
-            builder_.SetInsertPoint(initBB);
-            auto *val = genExpr(*s.init, env);
-            val = coerceToOptional(val, s.init->type, typeToUse);
-            builder_.CreateStore(val, gv, s.isVolatile);
-            builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_), guardGV);
-            builder_.CreateBr(contBB);
-            builder_.SetInsertPoint(contBB);
+            staticLocals_[&s] = {gv, guardGV};
+            initStaticLocal(s, gv, guardGV, env);
+        } else {
+            staticLocals_[&s] = {gv, nullptr};
         }
         return;
     }
@@ -2734,7 +2775,7 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
         // Error path: return a zero/null optional from this function
         builder_.SetInsertPoint(errBB);
         env.hasError = true;
-        emitDefers(env, /*isErrorPath=*/true);
+        emitDefers(env, 0, DeferExit::Error);
         if (env.returnSlot) {
             auto *slotTy = static_cast<llvm::AllocaInst *>(env.returnSlot)->getAllocatedType();
             builder_.CreateStore(llvm::Constant::getNullValue(slotTy), env.returnSlot);

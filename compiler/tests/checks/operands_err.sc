@@ -44,4 +44,11 @@ int g(int n, double d, float x, struct S s, int* p, int* q, fn void() cb, ?int o
     }
     return 0;
 }
+void lanes(vec<int, 4> v, vec<float, 4> f, vec<int, 8> w) {
+    auto a = v <= 2;   // EXPECT-ERROR: vector comparison requires matching vector types: 'vec<int, 4>' and 'int'
+    auto b = 2.0 < f;   // EXPECT-ERROR: vector comparison requires matching vector types
+    auto c = v == f;   // EXPECT-ERROR: vector comparison requires matching vector types
+    auto d = v < w;   // EXPECT-ERROR: vector comparison requires matching vector types
+    auto e = v == v;
+}
 int main() { return 0; }

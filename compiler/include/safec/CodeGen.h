@@ -44,36 +44,35 @@ struct FnEnv {
         std::string       label;    // empty = unlabeled
         llvm::BasicBlock *breakBB;
         llvm::BasicBlock *continueBB;
+        size_t breakDefers;      // deferList's size at each target: a jump
+        size_t continueDefers;   // there runs the defers above it
     };
     std::vector<LoopEntry> loopStack;
 
     void pushLoop(llvm::BasicBlock *brk, llvm::BasicBlock *cont,
                   const std::string &lbl = "") {
-        loopStack.push_back({lbl, brk, cont});
+        loopStack.push_back({lbl, brk, cont, deferList.size(), deferList.size()});
+    }
+    // A switch is a target for 'break' only; 'continue' keeps the enclosing one.
+    void pushSwitch(llvm::BasicBlock *brk) {
+        auto *loop = loopStack.empty() ? nullptr : &loopStack.back();
+        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, deferList.size(),
+                             loop ? loop->continueDefers : 0});
     }
     void popLoop() { if (!loopStack.empty()) loopStack.pop_back(); }
 
-    llvm::BasicBlock *breakBB(const std::string &lbl = "") const {
-        if (lbl.empty())
-            return loopStack.empty() ? nullptr : loopStack.back().breakBB;
+    const LoopEntry *target(const std::string &lbl) const {
         for (auto it = loopStack.rbegin(); it != loopStack.rend(); ++it)
-            if (it->label == lbl) return it->breakBB;
-        return nullptr;
-    }
-    llvm::BasicBlock *continueBB(const std::string &lbl = "") const {
-        if (lbl.empty())
-            return loopStack.empty() ? nullptr : loopStack.back().continueBB;
-        for (auto it = loopStack.rbegin(); it != loopStack.rend(); ++it)
-            if (it->label == lbl) return it->continueBB;
+            if (lbl.empty() || it->label == lbl) return &*it;
         return nullptr;
     }
 
-    // Defer tracking — LIFO list of deferred stmts
+    // The defers of the blocks being emitted, innermost last. Each block
+    // drops its own when it ends.
     std::vector<Stmt *> deferList;
     // The name → storage bindings in effect where each defer was written
-    // (parallel to deferList): defers are emitted at function exit, after
-    // genCompound has already restored the bindings of blocks they were
-    // declared in, so each one is emitted with its own snapshot.
+    // (parallel to deferList): a jump emits them from an inner block, where
+    // a name can mean another variable.
     std::vector<std::unordered_map<std::string, llvm::AllocaInst *>> deferLocals;
     // spawn_scoped handles awaiting their implicit join: (deferList.size()
     // at registration, alloca holding the i64 handle). Joined by
@@ -166,6 +165,7 @@ private:
     void genSwitch(SwitchStmt &s, FnEnv &env);
     void genReturn(ReturnStmt &s, FnEnv &env);
     void genVarDecl(VarDeclStmt &s, FnEnv &env);
+    void initStaticLocal(VarDeclStmt &s, llvm::GlobalVariable *gv, llvm::GlobalVariable *guard, FnEnv &env);
     // Coerce a scalar int/float value to exactly match targetTy (same-kind
     // width mismatches only — int<->int via zext/trunc, float<->float via
     // fpext/fptrunc; no-op if already matching or not a scalar pair). Used
@@ -202,14 +202,16 @@ private:
     void genExprStmt(ExprStmt &s, FnEnv &env);
     void genMatch(MatchStmt &s, FnEnv &env);
     void genAsm(AsmStmt &s, FnEnv &env);
-    // isErrorPath = false (a normal explicit 'return' or a function falling
-    // off its own end): runs plain 'defer's only — 'errdefer's are for the
-    // error path exclusively and must NOT fire here.
-    // isErrorPath = true (a try-propagated failure unwinding the
-    // function): runs *both* — general cleanup ('defer') still needs to
-    // happen, plus whatever error-specific cleanup ('errdefer') was
-    // registered.
-    void emitDefers(FnEnv &env, bool isErrorPath = false);
+    // Emits the pending defers above the first 'keep', newest first. They
+    // stay registered: the same ones are emitted again on other paths.
+    enum class DeferExit {
+        Jump,      // leaving a block: plain 'defer's
+        Return,    // leaving the function: also joins its scoped threads
+        Error,     // a failing 'try': 'errdefer's too
+    };
+    void emitDefers(FnEnv &env, size_t keep, DeferExit how);
+    // Ends the scope of the defers above the first 'keep'.
+    void endDeferScope(FnEnv &env, size_t keep);
 
     // ── Expression codegen ────────────────────────────────────────────────────
     // Returns the LLVM value of the expression (always an rvalue / load result)
@@ -334,6 +336,9 @@ private:
     // Global symbol table (name → llvm::Value*)
     std::unordered_map<std::string, llvm::Value *>   globals_;
     // Storage (allocas / globals) of variables declared 'volatile'.
+    // Static locals' storage and init guard. A defer's body is emitted once
+    // per path that runs it; all of them share the variable.
+    std::unordered_map<const VarDeclStmt *, std::pair<llvm::GlobalVariable *, llvm::GlobalVariable *>> staticLocals_;
     std::unordered_set<const llvm::Value *>          volatileStorage_;
     // String literal cache
     std::unordered_map<std::string, llvm::GlobalVariable *> strLits_;
