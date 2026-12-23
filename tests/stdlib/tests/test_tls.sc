@@ -374,6 +374,7 @@ static int g_srv_conns = 0;
 static int g_srv_ready = 0;
 static int g_srv_failures = 0;
 
+static int g_srv_hold = 0;    // the server accepts, but says nothing until this is 0
 static ?&int run_tls_server(?&int arg) {
     unsafe {
         int lfd = tcp_listen_nb((unsigned short)0);
@@ -388,6 +389,7 @@ static ?&int run_tls_server(?&int arg) {
             n = n + 1;
             fd_set_blocking(fd);
             sock_set_io_timeout(fd, 10000);
+            while (g_srv_hold != 0) { thread_sleep_ms(1UL); }
             struct Result<TlsStream, TlsError> r = g_acc.accept(fd);
             if (!r.ok()) {
                 printf("      server: %s\n", r.error.message);
@@ -534,6 +536,7 @@ void t_loopback_safec() {
 
 void t_nonblocking() {
     unsafe {
+        g_srv_hold = 1;
         ASSERT_TRUE(start_server("chain-ec.pem", "leaf-ec.key", TLS_BACKEND_SAFEC, 0, 1));
         struct TlsConfig cfg = TlsConfig::new();
         cfg.backend = TLS_BACKEND_SAFEC;
@@ -545,18 +548,17 @@ void t_nonblocking() {
         struct Result<TlsStream, TlsError> r = TlsStream::client(fd, "localhost", &cfg);
         ASSERT_TRUE(r.ok());
         struct TlsStream t = r.unwrap();
-        int wants = 0;
-        int h = TLS_WANT_READ;
+        int h = t.handshake();
+        g_srv_hold = 0;
+        ASSERT_EQ(h, TLS_WANT_READ);   // the server has said nothing yet
         int spins = 0;
         while (spins < 5000) {
             h = t.handshake();
             if (h != TLS_WANT_READ && h != TLS_WANT_WRITE) break;
-            wants = wants + 1;
             thread_sleep_ms(1UL);
             spins = spins + 1;
         }
         ASSERT_EQ(h, 0);
-        ASSERT_TRUE(wants > 0);   // the socket did make us wait
         ASSERT_EQ(t.version(), TLS_VERSION_1_3);
         const &char req = "GET / HTTP/1.0\r\n\r\n";
         long long w = TLS_WANT_WRITE;
