@@ -29,6 +29,8 @@ namespace safec {
 
 enum class DebugLevel { None, Lines, Full };
 
+struct PendingMark { size_t defers = 0, joins = 0; };
+
 // ── Code generation environment ───────────────────────────────────────────────
 // Per-function codegen state
 struct FnEnv {
@@ -39,25 +41,28 @@ struct FnEnv {
     llvm::AllocaInst            *returnSlot= nullptr; // for non-void returns
     std::unordered_map<std::string, llvm::AllocaInst *> locals;  // name → alloca
 
+    // How many defers and scoped threads are pending at some point.
+    PendingMark pending() const { return {deferList.size(), scopedJoins.size()}; }
+
     // Labeled loop stack for break/continue
     struct LoopEntry {
         std::string       label;    // empty = unlabeled
         llvm::BasicBlock *breakBB;
         llvm::BasicBlock *continueBB;
-        size_t breakDefers;      // deferList's size at each target: a jump
-        size_t continueDefers;   // there runs the defers above it
+        PendingMark breakKeep;      // what is pending at each target: a jump
+        PendingMark continueKeep;   // there runs the defers and joins above it
     };
     std::vector<LoopEntry> loopStack;
 
     void pushLoop(llvm::BasicBlock *brk, llvm::BasicBlock *cont,
                   const std::string &lbl = "") {
-        loopStack.push_back({lbl, brk, cont, deferList.size(), deferList.size()});
+        loopStack.push_back({lbl, brk, cont, pending(), pending()});
     }
     // A switch is a target for 'break' only; 'continue' keeps the enclosing one.
     void pushSwitch(llvm::BasicBlock *brk) {
         auto *loop = loopStack.empty() ? nullptr : &loopStack.back();
-        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, deferList.size(),
-                             loop ? loop->continueDefers : 0});
+        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, pending(),
+                             loop ? loop->continueKeep : PendingMark{}});
     }
     void popLoop() { if (!loopStack.empty()) loopStack.pop_back(); }
 
@@ -74,10 +79,29 @@ struct FnEnv {
     // (parallel to deferList): a jump emits them from an inner block, where
     // a name can mean another variable.
     std::vector<std::unordered_map<std::string, llvm::AllocaInst *>> deferLocals;
-    // spawn_scoped handles awaiting their implicit join: (deferList.size()
-    // at registration, alloca holding the i64 handle). Joined by
-    // emitDefers in the same LIFO order as the defers around them.
-    std::vector<std::pair<size_t, llvm::Value *>> scopedJoins;
+    // The spawn_scoped calls of the blocks being emitted, innermost last.
+    // Each block joins its own when it ends (see endBlock). 'live' says at
+    // run time whether the call has started a thread that nothing joined
+    // yet: the call may be in a branch not taken, and join(h) may come first.
+    struct ScopedJoin {
+        size_t            defers;   // deferList.size() at the call, for emitDefers' order
+        llvm::AllocaInst *handle;
+        llvm::AllocaInst *live;
+    };
+    std::vector<ScopedJoin> scopedJoins;
+    // The blocks being emitted, outermost first: which one (the statement or
+    // switch case), and what is pending where it starts.
+    struct Block { const void *key; PendingMark start; };
+    std::vector<Block> blocks;
+    // Each label's enclosing blocks, and, once it was emitted, how many scoped
+    // threads were pending where they start and at the label itself.
+    struct LabelInfo {
+        std::vector<const void *> blocks;
+        std::vector<size_t>       blockJoins;
+        size_t                    joins = 0;
+        bool                      emitted = false;
+    };
+    std::unordered_map<std::string, LabelInfo> labelInfo;
     bool                hasError = false; // set by TryExpr on null path
 
     // Goto/label support: forward-declared basic blocks for labels
@@ -155,10 +179,12 @@ private:
 
     // ── Statement codegen ──────────────────────────────────────────────────────
     void genStmt(Stmt &s, FnEnv &env);
-    void collectGotoLabels(Stmt &s, FnEnv &env); // pre-create BBs for goto labels
+    // pre-create BBs for goto labels; 'blocks': those around s (FnEnv::LabelInfo)
+    void collectGotoLabels(Stmt &s, FnEnv &env, std::vector<const void *> &blocks);
     bool stmtHasGotoLabel(Stmt &s);              // a goto target inside s
     void genStmtList(std::vector<StmtPtr> &body, FnEnv &env);
     void genCompound(CompoundStmt &s, FnEnv &env);
+    void genLoopBody(Stmt &body, FnEnv &env);
     void genIf(IfStmt &s, FnEnv &env);
     void genWhile(WhileStmt &s, FnEnv &env);
     void genFor(ForStmt &s, FnEnv &env);
@@ -202,16 +228,19 @@ private:
     void genExprStmt(ExprStmt &s, FnEnv &env);
     void genMatch(MatchStmt &s, FnEnv &env);
     void genAsm(AsmStmt &s, FnEnv &env);
-    // Emits the pending defers above the first 'keep', newest first. They
-    // stay registered: the same ones are emitted again on other paths.
+    // Emits what is pending above 'keep', newest first: defers, and the joins
+    // of scoped threads. They stay registered: the same ones are emitted
+    // again on other paths.
     enum class DeferExit {
-        Jump,      // leaving a block: plain 'defer's
-        Return,    // leaving the function: also joins its scoped threads
+        Leave,     // leaving a block or the function: plain 'defer's
         Error,     // a failing 'try': 'errdefer's too
     };
-    void emitDefers(FnEnv &env, size_t keep, DeferExit how);
-    // Ends the scope of the defers above the first 'keep'.
-    void endDeferScope(FnEnv &env, size_t keep);
+    void emitDefers(FnEnv &env, PendingMark keep, DeferExit how);
+    void emitScopedJoin(const FnEnv::ScopedJoin &j, FnEnv &env);
+    // A block's defers and scoped threads end with it.
+    void beginBlock(FnEnv &env, const void *key) { env.blocks.push_back({key, env.pending()}); }
+    void endBlock(FnEnv &env);
+    PendingMark keptByGoto(FnEnv &env, const GotoStmt &gs) const;
 
     // ── Expression codegen ────────────────────────────────────────────────────
     // Returns the LLVM value of the expression (always an rvalue / load result)
@@ -296,7 +325,9 @@ private:
     //     a vendor/third-party thread library.
     enum class ThreadBackend { Pthread, Win32, Hook };
     ThreadBackend selectThreadBackend() const;
-    llvm::Value *genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env);
+    // 'started' (optional) gets an i1: whether there is a thread to join.
+    llvm::Value *genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env,
+                                 llvm::Value **started = nullptr);
     void         genThreadJoin(llvm::Value *handleVal, FnEnv &env);
     llvm::Value *stepByOne(llvm::Value *v, llvm::Type *ty, const TypePtr &srcTy, int dir);
     llvm::Value *genSpawn(SpawnExpr &e, FnEnv &env);

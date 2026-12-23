@@ -668,6 +668,9 @@ int check_call(int e) {
                 return check_expr(e);
             }
             if (str_eq_lit(sid, "spawn_scoped") == 1) {
+                if (g_loop_head == 1) {
+                    err_at(e, "spawn_scoped can't be used in a loop's condition or increment, where no block ends to join each thread: start it in the loop's body");
+                }
                 if (g_node[e].nlist != 2) { err_at(e, "spawn_scoped expects 2 arguments (function, arg)"); return TY_ERROR; }
                 g_node[e].c = CK_BUILTIN;
                 g_node[e].op = BI_SPAWN;

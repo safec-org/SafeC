@@ -357,6 +357,7 @@ private:
     bool freestanding_ = false;  // --freestanding mode: warn on stdlib calls
     bool checkingPure_ = false;  // true while checking a 'pure' function body
     int  inDefer_      = 0;      // >0 inside a defer's body
+    bool inLoopHead_   = false;  // checking a loop's condition or increment
     int  loopDepth_    = 0;      // >0 when inside a loop (for break/continue validation)
     std::unordered_set<std::string> functionLabels_; // labels in current function
     TranslationUnit &tu_;

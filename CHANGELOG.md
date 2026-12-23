@@ -9,6 +9,17 @@ release tags.
 
 ### Breaking
 
+- **A `spawn_scoped` thread is joined at the end of its block**, and wherever
+  a `break`, `continue`, `goto`, `return` or failing `try` leaves that block;
+  it was joined when the function returned. The block is the nearest `{ }`
+  (an `unsafe { }` too), loop body, `switch` case or `match` arm, so a thread
+  that must run on past an inner block is started outside it. What was lent
+  to the thread is usable again after the block.
+- `join(h)` on a scoped thread whose block already ended is an error, where
+  the compiler can see which thread `h` is (a variable, or an array filled
+  only with such handles): it would join the thread twice.
+- `spawn_scoped` in a loop's condition or increment is an error (also in
+  scc): no block ends there to join each thread.
 - **A `defer` runs at the end of its block**, as documented, and wherever a
   `break`, `continue`, `goto`, `return` or failing `try` leaves that block.
   It ran when the function returned: also when its branch wasn't taken (so
@@ -83,6 +94,13 @@ release tags.
 
 ### Fixed
 
+- **`spawn_scoped` joins each thread it started exactly once.** One in a
+  branch that wasn't taken joined an uninitialized handle; in a loop only
+  the last thread was joined; and `join(h)` was followed by a second join of
+  the same thread at the function's return. Nor is a thread that failed to
+  start joined at the end of its block.
+- A value dropped by a `defer` written before the `spawn_scoped` that borrows
+  it is accepted: the thread is joined before that `defer` runs.
 - A static local inside a `defer` is one variable; each `return` had its own.
 - `malloc_defer` works directly in a `case` of a `switch`.
 - Comparing a `vec<T, N>` with a number or another vector type is an error; it

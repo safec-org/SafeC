@@ -613,7 +613,8 @@ CodeGen::ThreadBackend CodeGen::selectThreadBackend() const {
     return ThreadBackend::Pthread;
 }
 
-llvm::Value *CodeGen::genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env) {
+llvm::Value *CodeGen::genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env,
+                                      llvm::Value **started) {
     auto *PtrTy   = llvm::PointerType::get(ctx_, 0);
     auto *Int64Ty = llvm::Type::getInt64Ty(ctx_);
     auto *Int32Ty = llvm::Type::getInt32Ty(ctx_);
@@ -638,6 +639,7 @@ llvm::Value *CodeGen::genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, F
         auto *handle = builder_.CreateCall(ctTy, ctFn.getCallee(),
             {nullPtr, llvm::ConstantInt::get(Int64Ty, 0), fnVal, argVal,
              llvm::ConstantInt::get(Int32Ty, 0), nullPtr}, "win_thread");
+        if (started) *started = builder_.CreateIsNotNull(handle, "started");
         return builder_.CreatePtrToInt(handle, Int64Ty, "thread_id");
     }
     case ThreadBackend::Hook: {
@@ -645,6 +647,7 @@ llvm::Value *CodeGen::genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, F
         // ThreadBackend::Hook comment in CodeGen.h for who implements this.
         auto *hookTy = llvm::FunctionType::get(Int64Ty, {PtrTy, PtrTy}, false);
         auto hookFn  = mod_->getOrInsertFunction("__safec_thread_create", hookTy);
+        if (started) *started = builder_.getTrue();
         return builder_.CreateCall(hookTy, hookFn.getCallee(), {fnVal, argVal}, "thread_id");
     }
     case ThreadBackend::Pthread:
@@ -655,8 +658,9 @@ llvm::Value *CodeGen::genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, F
             {PtrTy, PtrTy, PtrTy, PtrTy}, false);
         auto ptCreateFn = mod_->getOrInsertFunction("pthread_create", ptCreateTy);
         auto *nullPtr = llvm::ConstantPointerNull::get(PtrTy);
-        builder_.CreateCall(ptCreateTy, ptCreateFn.getCallee(),
+        auto *rc = builder_.CreateCall(ptCreateTy, ptCreateFn.getCallee(),
             {handleAlloca, nullPtr, fnVal, argVal});
+        if (started) *started = builder_.CreateICmpEQ(rc, llvm::ConstantInt::get(Int32Ty, 0), "started");
         return builder_.CreateLoad(Int64Ty, handleAlloca, "thread_id");
     }
     }
@@ -974,8 +978,9 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
     }
 
     // Pre-collect goto labels — create forward-declared BBs
+    std::vector<const void *> blocks;
     for (auto &stmt : fn.body->body)
-        collectGotoLabels(*stmt, env);
+        collectGotoLabels(*stmt, env, blocks);
 
     // Generate body
     // (not genCompound: the body's defers and the scoped threads' joins run
@@ -984,7 +989,7 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
 
     // Falling off the end returns
     if (!isTerminated(builder_.GetInsertBlock())) {
-        emitDefers(env, 0, DeferExit::Return);
+        emitDefers(env, {}, DeferExit::Leave);
         builder_.CreateBr(env.returnBB);
     }
 
@@ -1453,7 +1458,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
     case StmtKind::Break: {
         auto &bs = static_cast<BreakStmt &>(s);
         if (auto *t = env.target(bs.label)) {
-            emitDefers(env, t->breakDefers, DeferExit::Jump);
+            emitDefers(env, t->breakKeep, DeferExit::Leave);
             builder_.CreateBr(t->breakBB);
         }
         break;
@@ -1462,7 +1467,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
         auto &cs = static_cast<ContinueStmt &>(s);
         auto *t = env.target(cs.label);
         if (t && t->continueBB) {
-            emitDefers(env, t->continueDefers, DeferExit::Jump);
+            emitDefers(env, t->continueKeep, DeferExit::Leave);
             builder_.CreateBr(t->continueBB);
         }
         break;
@@ -1524,12 +1529,16 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
         if (!isTerminated(builder_.GetInsertBlock()))
             builder_.CreateBr(bb);
         builder_.SetInsertPoint(bb);
+        auto &info = env.labelInfo[ls.label];
+        info.emitted = true;
+        info.joins = env.scopedJoins.size();
+        for (auto &b : env.blocks) info.blockJoins.push_back(b.start.joins);
         genStmt(*ls.body, env);
         break;
     }
     case StmtKind::Goto: {
         auto &gs = static_cast<GotoStmt &>(s);
-        emitDefers(env, (size_t)gs.deferDepth, DeferExit::Jump);
+        emitDefers(env, keptByGoto(env, gs), DeferExit::Leave);
         auto it = env.gotoLabels.find(gs.label);
         if (it != env.gotoLabels.end()) {
             builder_.CreateBr(it->second);
@@ -1584,7 +1593,17 @@ bool CodeGen::stmtHasGotoLabel(Stmt &s) {
 }
 
 // Pre-collect labels from a statement tree to create forward-declared BBs for goto
-void CodeGen::collectGotoLabels(Stmt &s, FnEnv &env) {
+void CodeGen::collectGotoLabels(Stmt &s, FnEnv &env, std::vector<const void *> &blocks) {
+    // 'blocks' mirrors the beginBlock/endBlock calls codegen will make.
+    auto inBlock = [&](const void *key, Stmt &body) {
+        blocks.push_back(key);
+        collectGotoLabels(body, env, blocks);
+        blocks.pop_back();
+    };
+    auto loopBody = [&](Stmt &body) {   // see genLoopBody
+        if (body.kind == StmtKind::Compound) collectGotoLabels(body, env, blocks);
+        else inBlock(&body, body);
+    };
     switch (s.kind) {
     case StmtKind::Label: {
         auto &ls = static_cast<LabelStmt &>(s);
@@ -1592,39 +1611,44 @@ void CodeGen::collectGotoLabels(Stmt &s, FnEnv &env) {
             env.gotoLabels[ls.label] =
                 llvm::BasicBlock::Create(ctx_, ls.label, env.fn);
         }
-        if (ls.body) collectGotoLabels(*ls.body, env);
+        env.labelInfo[ls.label].blocks = blocks;
+        if (ls.body) collectGotoLabels(*ls.body, env, blocks);
         break;
     }
     case StmtKind::Compound: {
         auto &cs = static_cast<CompoundStmt &>(s);
-        for (auto &stmt : cs.body) collectGotoLabels(*stmt, env);
+        blocks.push_back(&s);
+        for (auto &stmt : cs.body) collectGotoLabels(*stmt, env, blocks);
+        blocks.pop_back();
         break;
     }
     case StmtKind::If: {
         auto &is = static_cast<IfStmt &>(s);
-        if (is.then) collectGotoLabels(*is.then, env);
-        if (is.else_) collectGotoLabels(*is.else_, env);
+        if (is.then) collectGotoLabels(*is.then, env, blocks);
+        if (is.else_) collectGotoLabels(*is.else_, env, blocks);
         break;
     }
     case StmtKind::While: case StmtKind::DoWhile: {
         auto &ws = static_cast<WhileStmt &>(s);
-        if (ws.body) collectGotoLabels(*ws.body, env);
+        if (ws.body) loopBody(*ws.body);
         break;
     }
     case StmtKind::For: {
         auto &fs = static_cast<ForStmt &>(s);
-        if (fs.body) collectGotoLabels(*fs.body, env);
+        blocks.push_back(&s);
+        if (fs.body) loopBody(*fs.body);
+        blocks.pop_back();
         break;
     }
     case StmtKind::Unsafe: {
         auto &us = static_cast<UnsafeStmt &>(s);
-        if (us.body) collectGotoLabels(*us.body, env);
+        if (us.body) collectGotoLabels(*us.body, env, blocks);
         break;
     }
     case StmtKind::Switch: {
         auto &sw = static_cast<SwitchStmt &>(s);
         for (auto &c : sw.cases)
-            for (auto &stmt : c.body) collectGotoLabels(*stmt, env);
+            for (auto &stmt : c.body) inBlock(&c, *stmt);
         break;
     }
     default: break;
@@ -1663,10 +1687,19 @@ void CodeGen::genCompound(CompoundStmt &s, FnEnv &env) {
     // (otherwise '{ int r = 1; } r = r + 1;' after the block would update
     // the inner 'r').
     auto outerLocals = env.locals;
-    size_t defers = env.deferList.size();
+    beginBlock(env, &s);
     genStmtList(s.body, env);
-    endDeferScope(env, defers);
+    endBlock(env);
     env.locals = std::move(outerLocals);
+}
+
+// A loop's body is a block even without braces: each iteration joins the
+// thread it started.
+void CodeGen::genLoopBody(Stmt &body, FnEnv &env) {
+    if (body.kind == StmtKind::Compound) { genStmt(body, env); return; }
+    beginBlock(env, &body);
+    genStmt(body, env);
+    endBlock(env);
 }
 
 void CodeGen::genExprStmt(ExprStmt &s, FnEnv &env) {
@@ -1709,7 +1742,7 @@ void CodeGen::genWhile(WhileStmt &s, FnEnv &env) {
         // do { body } while (cond)
         if (!isTerminated(builder_.GetInsertBlock())) builder_.CreateBr(bodyBB);
         builder_.SetInsertPoint(bodyBB);
-        genStmt(*s.body, env);
+        genLoopBody(*s.body, env);
         if (!isTerminated(builder_.GetInsertBlock())) builder_.CreateBr(headerBB);
 
         builder_.SetInsertPoint(headerBB);
@@ -1725,7 +1758,7 @@ void CodeGen::genWhile(WhileStmt &s, FnEnv &env) {
         builder_.CreateCondBr(condVal, bodyBB, exitBB);
 
         builder_.SetInsertPoint(bodyBB);
-        genStmt(*s.body, env);
+        genLoopBody(*s.body, env);
         if (!isTerminated(builder_.GetInsertBlock())) builder_.CreateBr(headerBB);
     }
 
@@ -1735,6 +1768,7 @@ void CodeGen::genWhile(WhileStmt &s, FnEnv &env) {
 
 void CodeGen::genFor(ForStmt &s, FnEnv &env) {
     // for (init; cond; incr) body
+    beginBlock(env, &s);
     if (s.init) genStmt(*s.init, env);
 
     auto *headerBB = llvm::BasicBlock::Create(ctx_, "for.cond", env.fn);
@@ -1755,7 +1789,7 @@ void CodeGen::genFor(ForStmt &s, FnEnv &env) {
     }
 
     builder_.SetInsertPoint(bodyBB);
-    genStmt(*s.body, env);
+    genLoopBody(*s.body, env);
     if (!isTerminated(builder_.GetInsertBlock())) builder_.CreateBr(incrBB);
 
     builder_.SetInsertPoint(incrBB);
@@ -1764,6 +1798,7 @@ void CodeGen::genFor(ForStmt &s, FnEnv &env) {
 
     env.popLoop();
     builder_.SetInsertPoint(exitBB);
+    endBlock(env);
 }
 
 void CodeGen::genSwitch(SwitchStmt &s, FnEnv &env) {
@@ -1802,9 +1837,9 @@ void CodeGen::genSwitch(SwitchStmt &s, FnEnv &env) {
     env.pushSwitch(exitBB);
     for (size_t i = 0; i < s.cases.size(); ++i) {
         builder_.SetInsertPoint(blocks[i]);
-        size_t defers = env.deferList.size();
+        beginBlock(env, &s.cases[i]);
         genStmtList(s.cases[i].body, env);
-        endDeferScope(env, defers);
+        endBlock(env);
         if (!isTerminated(builder_.GetInsertBlock())) {
             auto *fallTo = (i + 1 < blocks.size()) ? blocks[i + 1] : exitBB;
             builder_.CreateBr(fallTo);
@@ -1896,7 +1931,7 @@ void CodeGen::genReturn(ReturnStmt &s, FnEnv &env) {
         builder_.CreateStore(val, env.returnSlot);
     }
     // The value is stored first: a defer can't change what is returned
-    emitDefers(env, 0, DeferExit::Return);
+    emitDefers(env, {}, DeferExit::Leave);
     builder_.CreateBr(env.returnBB);
 }
 
@@ -1993,19 +2028,14 @@ void CodeGen::emitDropGlue(llvm::Value *addr, const TypePtr &t0, FnEnv &env, int
     }
 }
 
-void CodeGen::emitDefers(FnEnv &env, size_t keep, DeferExit how) {
+void CodeGen::emitDefers(FnEnv &env, PendingMark keep, DeferExit how) {
     // Walk registration positions newest-first: at position p, first join
     // any spawn_scoped threads started after the first p defers were
     // registered, then run defer p-1 — i.e. plain LIFO over both kinds.
-    // Scoped threads belong to the function, not to a block.
-    for (size_t p = env.deferList.size() + 1; p-- > keep;) {
-        if (how != DeferExit::Jump)
-            for (size_t j = env.scopedJoins.size(); j-- > 0;) {
-                if (env.scopedJoins[j].first != p) continue;
-                auto *slot = static_cast<llvm::AllocaInst *>(env.scopedJoins[j].second);
-                genThreadJoin(builder_.CreateLoad(slot->getAllocatedType(), slot, "scoped.h"), env);
-            }
-        if (p == keep) break;
+    size_t j = env.scopedJoins.size();
+    for (size_t p = env.deferList.size() + 1; p-- > keep.defers;) {
+        while (j > keep.joins && env.scopedJoins[j - 1].defers == p) emitScopedJoin(env.scopedJoins[--j], env);
+        if (p == keep.defers) break;
         auto *ds = static_cast<DeferStmt *>(env.deferList[p - 1]);
         // An errdefer is for the error path only; the error path owes the
         // plain defers' cleanup too.
@@ -2018,19 +2048,50 @@ void CodeGen::emitDefers(FnEnv &env, size_t keep, DeferExit how) {
         env.locals = deferLocals[p - 1];
         env.deferList.resize(p - 1);
         env.deferLocals.resize(p - 1);
+        beginBlock(env, ds);
         genStmt(*ds->body, env);
+        endBlock(env);
         env.locals = std::move(locals);
         env.deferList = std::move(defers);
         env.deferLocals = std::move(deferLocals);
     }
 }
 
-void CodeGen::endDeferScope(FnEnv &env, size_t keep) {
-    if (env.deferList.size() == keep) return;
-    if (!isTerminated(builder_.GetInsertBlock())) emitDefers(env, keep, DeferExit::Jump);
-    env.deferList.resize(keep);
-    env.deferLocals.resize(keep);
-    for (auto &j : env.scopedJoins) j.first = std::min(j.first, keep);
+// Joins the thread if this path started it and nothing joined it yet.
+void CodeGen::emitScopedJoin(const FnEnv::ScopedJoin &j, FnEnv &env) {
+    auto *joinBB = llvm::BasicBlock::Create(ctx_, "scoped.join", env.fn);
+    auto *doneBB = llvm::BasicBlock::Create(ctx_, "scoped.joined", env.fn);
+    builder_.CreateCondBr(builder_.CreateLoad(builder_.getInt1Ty(), j.live, "scoped.live"), joinBB, doneBB);
+    builder_.SetInsertPoint(joinBB);
+    builder_.CreateStore(builder_.getFalse(), j.live);
+    genThreadJoin(builder_.CreateLoad(j.handle->getAllocatedType(), j.handle, "scoped.h"), env);
+    builder_.CreateBr(doneBB);
+    builder_.SetInsertPoint(doneBB);
+}
+
+void CodeGen::endBlock(FnEnv &env) {
+    PendingMark keep = env.blocks.back().start;
+    if (!isTerminated(builder_.GetInsertBlock())) emitDefers(env, keep, DeferExit::Leave);
+    env.deferList.resize(keep.defers);
+    env.deferLocals.resize(keep.defers);
+    env.scopedJoins.resize(keep.joins);
+    env.blocks.pop_back();
+}
+
+// What a goto leaves pending: the defers in effect at the label (counted by
+// Sema), and the scoped threads of the blocks around both it and the label,
+// except the ones it jumps back over.
+PendingMark CodeGen::keptByGoto(FnEnv &env, const GotoStmt &gs) const {
+    PendingMark keep{(size_t)gs.deferDepth, 0};
+    auto it = env.labelInfo.find(gs.label);
+    if (it == env.labelInfo.end()) return keep;
+    auto &to = it->second;
+    size_t common = 0;
+    while (common < env.blocks.size() && common < to.blocks.size() && env.blocks[common].key == to.blocks[common])
+        ++common;
+    keep.joins = common < env.blocks.size() ? env.blocks[common].start.joins : env.scopedJoins.size();
+    if (to.emitted) keep.joins = std::min(keep.joins, common < to.blocks.size() ? to.blockJoins[common] : to.joins);
+    return keep;
 }
 
 // ── Inline assembly codegen ──────────────────────────────────────────────────
@@ -2313,7 +2374,9 @@ void CodeGen::genMatch(MatchStmt &s, FnEnv &env) {
             }
         }
 
+        beginBlock(env, &arm);   // it holds the arm's bindings
         genStmt(*arm.body, env);
+        endBlock(env);
         if (!isTerminated(builder_.GetInsertBlock())) builder_.CreateBr(exitBB);
 
         builder_.SetInsertPoint(nextBB);
@@ -2784,7 +2847,7 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
         // Error path: return a zero/null optional from this function
         builder_.SetInsertPoint(errBB);
         env.hasError = true;
-        emitDefers(env, 0, DeferExit::Error);
+        emitDefers(env, {}, DeferExit::Error);
         if (env.returnSlot) {
             auto *slotTy = static_cast<llvm::AllocaInst *>(env.returnSlot)->getAllocatedType();
             builder_.CreateStore(llvm::Constant::getNullValue(slotTy), env.returnSlot);
@@ -3779,6 +3842,17 @@ llvm::Value *CodeGen::genCall(CallExpr &e, FnEnv &env) {
         if (ident.name == "__safec_join" && !e.args.empty()) {
             auto *handleVal = genExpr(*e.args[0], env);
             genThreadJoin(handleVal, env);
+            // Its block must not join a scoped thread again. The handle may
+            // have come through any variable, so it is compared at run time;
+            // a running thread's handle is unique.
+            if (handleVal->getType()->isIntegerTy())
+                for (auto &j : env.scopedJoins) {
+                    auto *hTy = j.handle->getAllocatedType();
+                    auto *other = builder_.CreateICmpNE(builder_.CreateLoad(hTy, j.handle, "scoped.h"),
+                                                        builder_.CreateZExtOrTrunc(handleVal, hTy), "scoped.other");
+                    auto *live = builder_.CreateLoad(builder_.getInt1Ty(), j.live, "scoped.live");
+                    builder_.CreateStore(builder_.CreateAnd(live, other), j.live);
+                }
             return llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0);
         }
         // ── Channel built-ins ───────────────────────────────────────────────
@@ -3884,16 +3958,26 @@ llvm::Value *CodeGen::genCall(CallExpr &e, FnEnv &env) {
             return llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0);
         }
         // ── spawn_scoped: same as spawn, plus an implicit join ──────────────
-        // The handle is kept in its own slot and joined by emitDefers on
-        // every exit path of the enclosing function, ordered like a 'defer'
-        // written at this point.
+        // The handle is kept in its own slot and joined wherever control
+        // leaves the enclosing block (see endBlock, emitDefers), unless
+        // join(h) already did.
         if (ident.name == "spawn_scoped" && e.args.size() == 2) {
             auto *fnVal  = genExpr(*e.args[0], env);
             auto *argVal = genExpr(*e.args[1], env);
-            auto *handle = genThreadCreate(fnVal, argVal, env);
-            auto *slot = createEntryAlloca(env, handle->getType(), "scoped.handle");
+            llvm::Value *started = nullptr;
+            auto *handle = genThreadCreate(fnVal, argVal, env, &started);
+            // No thread yet when the function starts.
+            auto newSlot = [&](llvm::Type *ty, const char *name) {
+                auto *slot = createEntryAlloca(env, ty, name);
+                llvm::IRBuilder<>(slot->getParent(), std::next(slot->getIterator()))
+                    .CreateStore(llvm::Constant::getNullValue(ty), slot);
+                return slot;
+            };
+            auto *slot = newSlot(handle->getType(), "scoped.handle");
+            auto *live = newSlot(builder_.getInt1Ty(), "scoped.live");
             builder_.CreateStore(handle, slot);
-            env.scopedJoins.push_back({env.deferList.size(), slot});
+            builder_.CreateStore(started, live);
+            env.scopedJoins.push_back({env.deferList.size(), slot, live});
             return handle;
         }
     }

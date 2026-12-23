@@ -49,6 +49,7 @@ extern int g_expect;
 extern int g_pure;
 extern int g_depth;
 extern int g_loop_depth;
+extern int g_loop_head;
 extern int g_in_defer;
 extern int g_cur_ret;
 extern int g_gkind[NSTR_MAX];

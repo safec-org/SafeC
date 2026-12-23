@@ -520,7 +520,9 @@ void check_stmt(int s) {
         return;
     }
     if (k == S_WHILE || k == S_DO) {
+        g_loop_head = 1;
         check_cond(g_node[s].a);
+        g_loop_head = 0;
         g_loop_depth = g_loop_depth + 1;
         check_stmt(g_node[s].b);
         g_loop_depth = g_loop_depth - 1;
@@ -529,8 +531,10 @@ void check_stmt(int s) {
     if (k == S_FOR) {
         push_scope(0);
         if (g_node[s].a != 0) { check_stmt(g_node[s].a); }
+        g_loop_head = 1;
         if (g_node[s].b != 0) { check_expr(g_node[s].b); }
         if (g_node[s].c != 0) { check_expr(g_node[s].c); }
+        g_loop_head = 0;
         g_loop_depth = g_loop_depth + 1;
         check_stmt(g_node[s].d);
         g_loop_depth = g_loop_depth - 1;
@@ -582,6 +586,7 @@ void check_function(int f) {
     int saved_fn = g_cur_fn;
     int saved_ret = g_cur_ret;
     int saved_loop = g_loop_depth;
+    int saved_head = g_loop_head;
     int saved_defer = g_in_defer;
     int saved_env = g_nenv;
     int saved_pure = g_pure;
@@ -603,6 +608,7 @@ void check_function(int f) {
     }
     g_cur_ret = func_ret(f);
     g_loop_depth = 0;
+    g_loop_head = 0;
     g_in_defer = 0;
     g_pure = 0;
     if ((g_func[f].flags & NF_PURE) != 0) { g_pure = 1; }
@@ -635,6 +641,7 @@ void check_function(int f) {
     g_cur_fn = saved_fn;
     g_cur_ret = saved_ret;
     g_loop_depth = saved_loop;
+    g_loop_head = saved_head;
     g_in_defer = saved_defer;
     g_nenv = saved_env;
     g_pure = saved_pure;

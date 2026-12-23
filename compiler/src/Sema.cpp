@@ -2249,9 +2249,12 @@ void Sema::checkFunction(FunctionDecl &fn) {
     checkGotoJumps(fn);
 
     int outerDefer = inDefer_;   // an instantiation is checked from inside its caller
+    bool outerLoopHead = inLoopHead_;
     inDefer_ = 0;
+    inLoopHead_ = false;
     checkCompound(*fn.body, fn);
     inDefer_ = outerDefer;
+    inLoopHead_ = outerLoopHead;
     checkMissingReturn(fn);
 
     checkingPure_ = prevPure;
@@ -2667,7 +2670,9 @@ void Sema::checkIf(IfStmt &s, FunctionDecl &fn) {
 }
 
 void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
+    inLoopHead_ = true;
     checkCondition(*s.cond, checkExpr(*s.cond));
+    inLoopHead_ = false;
 
     ++loopDepth_;
     checkStmt(*s.body, fn);
@@ -2677,8 +2682,10 @@ void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
 void Sema::checkFor(ForStmt &s, FunctionDecl &fn) {
     pushScope();
     if (s.init) checkStmt(*s.init, fn);
+    inLoopHead_ = true;
     if (s.cond) checkCondition(*s.cond, checkExpr(*s.cond));
     if (s.incr) checkExpr(*s.incr);
+    inLoopHead_ = false;
 
     ++loopDepth_;
     checkStmt(*s.body, fn);
@@ -4705,8 +4712,12 @@ TypePtr Sema::checkCall(CallExpr &e) {
         // ── Scoped spawn: guarantees join before scope exit ─────────────────
         if (ident.name == "spawn_scoped") {
             // spawn_scoped(fn, arg) → long long (thread handle)
-            // Like spawn, but Sema registers a deferred join at current scope.
-            // Region isolation: mutable non-static refs are still rejected.
+            // Like spawn, but CodeGen joins the thread where the enclosing
+            // block ends. A loop's condition and increment run once per
+            // iteration with no block of their own to join in.
+            if (inLoopHead_)
+                diag_.error(e.loc, "spawn_scoped can't be used in a loop's condition or increment, where no block "
+                                   "ends to join each thread: start it in the loop's body");
             if (e.args.size() != 2)
                 diag_.error(e.loc, "spawn_scoped expects 2 arguments (function, arg)");
             for (size_t i = 0; i < e.args.size(); ++i) {
