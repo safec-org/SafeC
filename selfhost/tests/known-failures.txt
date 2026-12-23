@@ -8,6 +8,7 @@
 ctests/simd/vector_align.sc
 ctests/simd/lane_ops.sc
 # malloc_defer (parser sugar) is not supported (SUBSET.md, "Not supported")
+ctests/defer/malloc_defer_loop.sc
 ctests/regions/malloc_defer_typed.sc
 # safec's import of the host's C headers through clang (<complex.h> here):
 # scc has no C header import, only the shims in selfhost/include
@@ -19,6 +20,7 @@ ctests/lifetimes/container_refs_err.sc
 
 # ownership (Drop) errors: scc doesn't run safec's ownership checks
 # (SUBSET.md, "Ownership and thread safety")
+ctests/defer/memory_err.sc
 ctests/ownership/borrows_err.sc
 ctests/ownership/destructors_err.sc
 ctests/ownership/forget_err.sc

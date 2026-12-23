@@ -2261,11 +2261,15 @@ std::unique_ptr<CompoundStmt> Parser::parseCompoundStmt() {
 }
 
 // The statement after 'if (...)', 'else', a loop's head or 'defer'. A
-// declaration there would be visible, and unset, after it.
+// declaration there would be visible, and unset, after it; a defer would run
+// right away, that statement being all of its block.
 StmtPtr Parser::parseBody(const char *of) {
     auto body = parseStmt();
     if (body && (body->kind == StmtKind::VarDecl || body->kind == StmtKind::MultiVarDecl))
         diag_.error(body->loc, std::string("a declaration can't be the whole body of ") + of + "; put it in '{ }'");
+    if (body && body->kind == StmtKind::Defer)
+        diag_.error(body->loc, std::string("a 'defer' can't be the whole body of ") + of +
+                               ": it would run right away. Put the condition inside it instead: 'defer { if (...) ... }'");
     return body;
 }
 
@@ -2282,6 +2286,10 @@ StmtPtr Parser::parseIfStmt() {
         auto then = parseStmt();
         StmtPtr else_;
         if (match(TK::KW_else)) else_ = parseStmt();
+        for (auto *b : {then.get(), else_.get()})
+            if (b && b->kind == StmtKind::Defer)
+                diag_.error(b->loc, "a 'defer' can't be the whole body of 'if const': it would run right away. "
+                                    "Put the condition inside it instead: 'defer { if const (...) ... }'");
         return std::make_unique<IfConstStmt>(std::move(cond), std::move(then),
                                              std::move(else_), loc);
     }
@@ -2695,6 +2703,8 @@ StmtPtr Parser::parseMatchStmt() {
             expect(TK::Colon, "expected ':' after match pattern(s)");
         }
         arm.body = parseStmt();
+        if (arm.body && arm.body->kind == StmtKind::Defer)
+            diag_.error(arm.body->loc, "a 'defer' can't be the whole body of a match arm: it would run right away");
         arms.push_back(std::move(arm));
     }
     expect(TK::RBrace, "expected '}' closing match");
@@ -2757,6 +2767,8 @@ StmtPtr Parser::parseSwitchStmt() {
         while (!atEnd() && !cur().is(TK::RBrace) &&
                !cur().is(TK::KW_case) && !cur().is(TK::KW_default)) {
             sc.body.push_back(parseStmt());
+            // malloc_defer()'s defer, as in parseCompoundStmt
+            if (pendingExtraStmt_) sc.body.push_back(std::move(pendingExtraStmt_));
         }
         cases.push_back(std::move(sc));
     }
