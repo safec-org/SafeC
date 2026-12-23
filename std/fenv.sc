@@ -8,7 +8,25 @@ namespace std {
 
 extern int feclearexcept(int excepts);
 extern int fetestexcept(int excepts);
+#if defined(_WIN32)
+// Inline in the Windows SDK's <fenv.h>, so no library has it: raise each
+// exception with an operation that causes it, as that one does.
+static int feraiseexcept(int excepts) {
+    volatile double zero = 0.0;
+    volatile double one = 1.0;
+    volatile double big = 1.0e+308;
+    volatile double tiny = 1.0e-308;
+    volatile double r = 0.0;
+    if ((excepts & FE_INVALID()) != 0)   { r = zero / zero; }
+    if ((excepts & FE_DIVBYZERO()) != 0) { r = one / zero; }
+    if ((excepts & FE_OVERFLOW()) != 0)  { r = big * big; }
+    if ((excepts & FE_UNDERFLOW()) != 0) { r = tiny * tiny; }
+    if ((excepts & FE_INEXACT()) != 0)   { r = one / 3.0; }
+    return 0;
+}
+#else
 extern int feraiseexcept(int excepts);
+#endif
 extern int fegetround();
 extern int fesetround(int round);
 extern int fegetenv(unsigned char* envp);

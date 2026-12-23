@@ -39,6 +39,13 @@
 #include <std/sched/reactor.h>
 #include <std/reactive/signal.h>
 
+// Where the test's files go: the working directory's build/ on Windows.
+#if defined(_WIN32)
+#define TMP_ "build/"
+#else
+#define TMP_ "/tmp/"
+#endif
+
 struct Pkt { long long id; int len; };
 
 void t_typed_alloc() {
@@ -623,7 +630,7 @@ void t_time() {
 
 void t_file() {
     unsafe {
-        const &char path = "/tmp/safec_stdlib_test_file.txt";
+        const &char path = TMP_ "safec_stdlib_test_file.txt";
         ?&File wq = File::open(path, "wb");
         ASSERT_FALSE(wq.is_null());
         if (wq.is_null()) return;
@@ -649,7 +656,7 @@ void t_file() {
 // read_exact (and its early-EOF result), copy_stream in both directions.
 void t_io_traits() {
     unsafe {
-        const &char path = "/tmp/safec_stdlib_test_traits.bin";
+        const &char path = TMP_ "safec_stdlib_test_traits.bin";
         unsigned char data[10000];
         unsigned long i = 0UL;
         while (i < 10000UL) { data[i] = (unsigned char)(i * 7UL + 3UL); i = i + 1UL; }
@@ -674,7 +681,7 @@ void t_io_traits() {
         ASSERT_EQ(copy_stream(src, &p), 10000);
         src.close();
         ASSERT_EQ(p.close_write(), 0);
-        const &char path2 = "/tmp/safec_stdlib_test_traits2.bin";
+        const &char path2 = TMP_ "safec_stdlib_test_traits2.bin";
         &File dst = std::expect_ref(File::open(path2, "wb"), "dest");
         ASSERT_EQ(copy_stream(&p, dst), 10000);
         dst.close();
@@ -835,7 +842,7 @@ void t_io_roles() {
         ASSERT_EQ(stream_echo(&m, src, 3000UL), 1);
 
         // SeekableStream: File, MemStream; stream_size is File::size too.
-        const &char path = "/tmp/safec_stdlib_test_roles.bin";
+        const &char path = TMP_ "safec_stdlib_test_roles.bin";
         &File f = std::expect_ref(File::open(path, "w+b"), "w+b handle");
         ASSERT_EQ(seek_roundtrip(f, src, 3000UL), 1);
         ASSERT_EQ(f.size(), 3000);
@@ -1100,12 +1107,17 @@ void t_ipc() {
     unsafe {
         struct Pipe p;
         ASSERT_EQ(p.init(), 0);
-        ASSERT_EQ(p.set_read_nonblocking(), 0);
         unsigned char buf[16];
+#if defined(_WIN32)   // anonymous pipes are always blocking there
+        ASSERT_EQ(p.set_read_nonblocking(), -1);
+        ASSERT_EQ(p.set_write_nonblocking(), -1);
+#else
+        ASSERT_EQ(p.set_read_nonblocking(), 0);
         // Empty non-blocking pipe: returns at once instead of blocking.
         ASSERT_EQ(p.read(buf[0..16UL]), -1);
         ASSERT_TRUE(sock_would_block());
         ASSERT_EQ(p.set_write_nonblocking(), 0);
+#endif
         ASSERT_EQ(p.write(str_bytes("ping")), 4);
         ASSERT_EQ(p.read(buf[0..16UL]), 4);
         ASSERT_EQ(buf[3], 'g');
@@ -1113,7 +1125,8 @@ void t_ipc() {
         ASSERT_EQ(p.read(buf[0..16UL]), 0);          // EOF
         ASSERT_EQ(p.close_read(), 0);
 
-        const &char path = "/tmp/safec_std_test_uds.sock";
+#if !defined(_WIN32)   // no Unix sockets backend there (uds.h)
+        const &char path = TMP_ "safec_std_test_uds.sock";
         ASSERT_EQ(uds_unlink(path), 0);                      // missing is fine
         int lfd = uds_listen_nb(path);
         ASSERT_TRUE(lfd >= 0);
@@ -1128,6 +1141,7 @@ void t_ipc() {
         ASSERT_EQ(sched_htons((unsigned short)0x1234), 0x3412);
         ASSERT_EQ(uds_unlink(path), 0);
         ASSERT_EQ(uds_listen_nb("/tmp/a-path-that-is-far-too-long-for-sun-path-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), -1);
+#endif
     }
 }
 
@@ -1166,9 +1180,17 @@ void t_reactor() {
     unsafe {
         struct Pipe p;
         ASSERT_EQ(p.init(), 0);
+#if defined(_WIN32)   // only sockets can be polled there: a listener with a client waiting
+        int rfd = tcp_listen_nb((unsigned short)47613);
+        ASSERT_TRUE(rfd >= 0);
+        r.add(rfd, SCHED_READ);
+        int client = tcp_connect_nb(sched_ipv4((unsigned char)127, (unsigned char)0, (unsigned char)0, (unsigned char)1), (unsigned short)47613);
+        ASSERT_TRUE(client >= 0);
+#else
         int rfd = (int)p.read_fd;
         r.add(rfd, SCHED_READ);
         ASSERT_EQ(p.write(str_bytes("x")), 1);
+#endif
         g_rx_fd = -1; g_rx_n = 0;
         fn void(?&int, int, int) cb = reactor_seen_;
         ASSERT_TRUE(r.poll_events(cb, null, 1000LL) >= 1);

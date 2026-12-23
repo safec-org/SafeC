@@ -265,10 +265,12 @@ void device_webgpu_register_();
 // Called by device.sc on first use; the program's own translation units
 // define it (weakly, once per unit -- they are identical) for the backends
 // their features enable, which is what links a backend into a program.
-void device_link_backends_() __attribute__((weak));
+// (Declared without 'weak': on Windows a weak declaration leaves an undefined
+// symbol with its own default in every unit, which conflicts with this one.)
+void device_link_backends_();
 #if defined(SAFEC_FEATURE_ROCM) || defined(SAFEC_FEATURE_CUDA) || defined(SAFEC_FEATURE_MPS) || \
     defined(SAFEC_FEATURE_VULKAN) || defined(SAFEC_FEATURE_WEBGPU)
-void device_link_backends_() __attribute__((weak)) {
+inline void device_link_backends_() __attribute__((weak)) {
 #if defined(SAFEC_FEATURE_ROCM)
     device_rocm_register_();
 #endif

@@ -11,6 +11,13 @@
 #include <std/gui/gui_png.h>
 #include <std/gui/gui_text.h>
 
+// Where the test's files go: the working directory's build/ on Windows.
+#if defined(_WIN32)
+#define TMP_ "build/"
+#else
+#define TMP_ "/tmp/"
+#endif
+
 static struct GuiColor rgb(unsigned int hex) { return GuiColor::hex(hex); }
 
 // channel c (0=R .. 3=A) of pixel (x, y), as stored (premultiplied)
@@ -448,9 +455,9 @@ void t_images() {
     ASSERT_TRUE(near(ch(&straight, 0, 0, 0), 255 * 128 / 255, 1));
     straight.free();
     // PNG round trip.
-    ASSERT_TRUE(src.save_png("/tmp/safec_gui_canvas_test.png"));
+    ASSERT_TRUE(src.save_png(TMP_ "safec_gui_canvas_test.png"));
     struct GuiImage back;
-    ASSERT_TRUE(back.load_png_file("/tmp/safec_gui_canvas_test.png"));
+    ASSERT_TRUE(back.load_png_file(TMP_ "safec_gui_canvas_test.png"));
     ASSERT_EQ(back.width, 4);
     ASSERT_EQ(back.get_pixel(1, 0), 0x0000FFFFU);
     back.free();
@@ -548,7 +555,7 @@ void t_golden() {
     draw_scene(&c);
     c.free();
     int bad = compare_golden(&img, "fixtures/gui/canvas_scene.png");
-    if (bad != 0) { img.save_png("/tmp/safec_gui_canvas_scene_actual.png"); }
+    if (bad != 0) { img.save_png(TMP_ "safec_gui_canvas_scene_actual.png"); }
     ASSERT_EQ(bad, 0);
     img.free();
 }

@@ -5345,6 +5345,12 @@ TypePtr Sema::checkCast(CastExpr &e) {
         };
         TypePtr from = strip(srcTy), to = strip(e.targetType);
         bool arrayToScalar = from->kind == TypeKind::Array && to->isArithmetic();
+        // An array isn't a value to convert to ('(int[])0' reached LLVM as one);
+        // '(int[]){1, 2}' is a compound literal, not a cast.
+        if (to->kind == TypeKind::Array && e.operand->kind != ExprKind::Compound) {
+            diag_.error(e.loc, "cannot cast to the array type '" + e.targetType->str() + "'");
+            return e.targetType;
+        }
         auto address = [](const TypePtr &t) {
             return t->kind == TypeKind::Pointer || t->kind == TypeKind::Reference || t->kind == TypeKind::Function;
         };

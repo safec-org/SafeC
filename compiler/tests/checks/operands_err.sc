@@ -15,6 +15,8 @@ int f(int n, double d, struct S s, []int sl, ?int o, int* p) {
     b = !s;   // EXPECT-ERROR: condition must be boolean or numeric, not 'S'
     n = s ? 1 : 2;   // EXPECT-ERROR: condition must be boolean or numeric
     for (; s;) { }   // EXPECT-ERROR: condition must be boolean or numeric
+    p = (int[])0;   // EXPECT-ERROR: cannot cast to the array type
+    p = (int[3])a;   // EXPECT-ERROR: cannot cast to the array type
     n = (int)s;   // EXPECT-ERROR: cannot cast 'S' to 'int'
     s = (struct S)n;   // EXPECT-ERROR: cannot cast 'int' to 'S'
     n = (int)o;   // EXPECT-ERROR: cannot cast

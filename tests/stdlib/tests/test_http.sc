@@ -494,6 +494,14 @@ void t_ws_frame_with_handshake() {
 // A WsConn that never connected — WsConn::closed(), or a zeroed one after a
 // failed accept() — is closed (fd -1): dropping it neither writes a close
 // frame to nor closes fd 0. fd 0 is pointed at a pipe here to watch.
+#if defined(_WIN32)
+extern int closesocket(unsigned long long fd);
+static int close(int fd) { unsafe { return closesocket((unsigned long long)fd); } }   // only sockets here
+#else
+extern int close(int fd);
+#endif
+
+#if !defined(_WIN32)   // a CRT descriptor and a socket are different things there
 extern int dup(int fd);
 extern int dup2(int fd, int fd2);
 
@@ -528,6 +536,8 @@ void t_ws_closed() {
         p.close_write();
     }
 }
+
+#endif
 
 void t_websocket() {
     start_servers();
@@ -588,7 +598,6 @@ void t_websocket() {
     }
 }
 
-extern int close(int fd);
 
 static long long ms_since(long long t0) {
     return (time_mono_ns() - t0) / 1000000LL;
@@ -751,7 +760,11 @@ void t_resolve() {
     }
 }
 
+#if defined(_WIN32)
+static unsigned int alarm(unsigned int seconds) { return 0U; }   // no SIGALRM: CI's own time limit
+#else
 extern unsigned int alarm(unsigned int seconds);
+#endif
 
 int main() {
     // Watchdog: a networking regression should fail this test, not hang
@@ -767,7 +780,9 @@ int main() {
         t.add("oauth2 code exchange", t_oauth2);
         t.add("rpc + server_fn", t_rpc);
         t.add("websocket", t_websocket);
+#if !defined(_WIN32)
         t.add("websocket: closed / failed-accept conn", t_ws_closed);
+#endif
         t.add("websocket frame sent with the handshake", t_ws_frame_with_handshake);
         t.add("connect/handshake timeouts", t_connect_timeout);
         t.add("write to closed peer", t_write_to_closed_peer);

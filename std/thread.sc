@@ -105,7 +105,16 @@ inline int mutex_destroy(&unsigned long long m) {
 }
 
 int mutex_lock(&unsigned long long m)    { unsafe { EnterCriticalSection((Win32CritSec_*)(*m)); return 0; } }
-int mutex_trylock(&unsigned long long m) { unsafe { return TryEnterCriticalSection((Win32CritSec_*)(*m)) ? 0 : 1; } }
+int mutex_trylock(&unsigned long long m) {
+    unsafe {
+        if (!TryEnterCriticalSection((Win32CritSec_*)(*m))) return 1;
+        // A critical section lets its owner in again; a mutex doesn't, here
+        // or on the other systems. CRITICAL_SECTION's RecursionCount says so.
+        const int* recursion = (const int*)((const unsigned char*)(*m) + 12);
+        if (*recursion > 1) { LeaveCriticalSection((Win32CritSec_*)(*m)); return 1; }
+        return 0;
+    }
+}
 int mutex_unlock(&unsigned long long m)  { unsafe { LeaveCriticalSection((Win32CritSec_*)(*m)); return 0; } }
 
 inline int cond_init(&unsigned long long cv) {

@@ -24,12 +24,16 @@ extern int  CreatePipe(unsigned long long* hReadPipe, unsigned long long* hWrite
 extern int  ReadFile(unsigned long long hFile, unsigned char* lpBuffer, unsigned int nNumberOfBytesToRead, unsigned int* lpNumberOfBytesRead, Win32Overlapped_* lpOverlapped);
 extern int  WriteFile(unsigned long long hFile, const unsigned char* lpBuffer, unsigned int nNumberOfBytesToWrite, unsigned int* lpNumberOfBytesWritten, Win32Overlapped_* lpOverlapped);
 extern int  CloseHandle(unsigned long long hObject);
+extern unsigned int GetLastError();
+#define ERROR_BROKEN_PIPE_ 109U
 
+// A 64 KB buffer, as on Linux: the default (4 KB) makes a program that fills
+// the pipe before reading it hang here only.
 inline int Pipe::init() {
     unsigned long long readH = 0ULL;
     unsigned long long writeH = 0ULL;
     int ok;
-    unsafe { ok = CreatePipe(&readH, &writeH, (Win32SecAttrs_*)0, 0U); }
+    unsafe { ok = CreatePipe(&readH, &writeH, (Win32SecAttrs_*)0, 65536U); }
     if (ok == 0) {
         return -1;
     }
@@ -50,6 +54,8 @@ inline long long Pipe::read([]unsigned char buf_s) {
     int ok;
     unsafe { ok = ReadFile(h, (unsigned char*)buf, (unsigned int)count, &got, (Win32Overlapped_*)0); }
     if (ok == 0) {
+        // The write end is closed and the pipe is empty: end of file.
+        unsafe { if (GetLastError() == ERROR_BROKEN_PIPE_) return 0LL; }
         return -1LL;
     }
     return (long long)got;

@@ -794,6 +794,15 @@ llvm::Function *CodeGen::genFunctionProto(FunctionDecl &fn) {
     // undefined reference that resolves to null when nothing defines it.
     if (fn.isWeak && !fn.isStatic)
         llvmFn->setLinkage(fn.body ? llvm::Function::WeakAnyLinkage : llvm::Function::ExternalWeakLinkage);
+    // COFF has no weak definitions: LLVM emits an undefined symbol with a
+    // default, and link.exe rejects two objects whose defaults differ. An
+    // 'inline' one, which several units define, goes in a COMDAT instead: the
+    // linker keeps the first.
+    if (fn.isWeak && fn.isInline && fn.body && !fn.isStatic) {
+        llvm::Triple t(mod_->getTargetTriple().empty()
+            ? llvm::Triple(llvm::sys::getDefaultTargetTriple()) : mod_->getTargetTriple());
+        if (t.isOSBinFormatCOFF()) llvmFn->setComdat(mod_->getOrInsertComdat(fn.name));
+    }
     if (!fn.wasmExportName.empty())   llvmFn->addFnAttr("wasm-export-name", fn.wasmExportName);
     if (!fn.wasmImportModule.empty()) llvmFn->addFnAttr("wasm-import-module", fn.wasmImportModule);
     if (!fn.wasmImportName.empty())   llvmFn->addFnAttr("wasm-import-name", fn.wasmImportName);
