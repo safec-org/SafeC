@@ -37,7 +37,7 @@ struct String {
     int            push(const &char cstr);
     int            push_bytes([]const char bytes);           // append the bytes (need not be NUL-terminated)
     int            push_n_(const &char data, unsigned long n); // internal: push_bytes's (reference, length) core
-    int            push_str(&String other);
+    int            push_str(const &String other);
     int            push_int(long long v);
     int            push_uint(unsigned long long v);
     int            push_float(double v, int decimals);
@@ -87,12 +87,12 @@ struct String {
     unsigned long  split_whitespace([]String out) const;
 
     // ── Comparison ──────────────────────────────────────────────────────────
-    int            eq(&String other) const;
+    int            eq(const &String other) const;
     int            eq_cstr(const &char other) const;
-    int            cmp(&String other) const;     // <0, 0, >0
-    int            lt(&String other) const;
-    int            gt(&String other) const;
-    int            eq_ignore_case(&String other) const;
+    int            cmp(const &String other) const;     // <0, 0, >0
+    int            lt(const &String other) const;
+    int            gt(const &String other) const;
+    int            eq_ignore_case(const &String other) const;
     int            eq_cstr_ignore_case(const &char other) const;
 
     // ── Query ───────────────────────────────────────────────────────────────

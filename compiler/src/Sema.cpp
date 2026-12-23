@@ -2308,6 +2308,7 @@ void Sema::checkReturn(ReturnStmt &s, FunctionDecl &fn) {
         // Type compatibility
         if (fn.returnType && !fn.returnType->isVoid() &&
             !valTy->isError() && !fn.returnType->isError()) {
+            checkConstDecay(*s.value, fn.returnType);
             if (!canImplicitlyConvert(valTy, fn.returnType) &&
                 !intLiteralFitsType(*s.value, fn.returnType) &&
                 !floatLitFitsType(*s.value, fn.returnType)) {
@@ -2393,6 +2394,7 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
 
         if (s.declType) initTy = coerceGenericFnValue(*s.init, initTy, s.declType);
         if (s.declType && !s.declType->isError() && !initTy->isError()) {
+            checkConstDecay(*s.init, s.declType);
             if (!canImplicitlyConvert(initTy, s.declType) &&
                 !intLiteralFitsType(*s.init, s.declType) &&
                 !floatLitFitsType(*s.init, s.declType)) {
@@ -2873,6 +2875,10 @@ TypePtr Sema::checkUnary(UnaryExpr &e) {
             diag_.error(e.loc, "++ / -- requires numeric or pointer type");
         else if (operandTy->kind == TypeKind::Pointer && !inUnsafeScope())
             diag_.error(e.loc, "raw pointer arithmetic requires 'unsafe' block");
+        else if (e.operand->isLValue && isReadOnlyPlace(*e.operand))
+            checkWritable(*e.operand, e.loc, "modify");
+        else if (!e.operand->isLValue)
+            diag_.error(e.loc, "++ / -- requires an lvalue");
         return operandTy;
     case UnaryOp::SizeofExpr:
         return makeInt(64, false);
@@ -2939,7 +2945,7 @@ TypePtr Sema::checkAddrOf(UnaryExpr &e) {
     if (!e.operand->isLValue && !designatesObject) {
         diag_.error(e.loc, "address-of operator requires lvalue");
     }
-    bool resultMut = e.operand->isLValue;
+    bool resultMut = e.operand->isLValue && !isReadOnlyPlace(*e.operand);
     // Borrow tracking happens at the binding site (var decl, assignment, or
     // call argument), not here — '&x' alone doesn't know whether the
     // resulting reference will be bound mutably or as a shared/const
@@ -2995,6 +3001,68 @@ TypePtr Sema::checkAddrOf(UnaryExpr &e) {
     // '&x' of a volatile lvalue is a reference to volatile, as in C.
     return makeReference(std::move(operandTy), r, false, resultMut, {},
                          isVolatileLValue(*e.operand));
+}
+
+const VarDecl *Sema::constRoot(const Expr &e) const {
+    const Expr *cur = &e;
+    while (cur) {
+        const Expr *base = nullptr;
+        if (cur->kind == ExprKind::Ident) {
+            auto *vd = static_cast<const IdentExpr &>(*cur).resolved;
+            return vd && vd->isConst ? vd : nullptr;
+        }
+        if (cur->kind == ExprKind::Member) base = static_cast<const MemberExpr &>(*cur).base.get();
+        else if (cur->kind == ExprKind::Subscript) base = static_cast<const SubscriptExpr &>(*cur).base.get();
+        if (!base || !base->type) return nullptr;
+        switch (base->type->kind) {
+        case TypeKind::Struct: case TypeKind::Tuple: case TypeKind::Array: case TypeKind::Vector:
+            break;
+        default:
+            return nullptr;   // through a reference, pointer or slice: its own mutability decides
+        }
+        cur = base;
+    }
+    return nullptr;
+}
+
+bool Sema::isReadOnlyPlace(const Expr &e) const {
+    for (const Expr *cur = &e; cur;) {
+        const Expr *base = nullptr;
+        switch (cur->kind) {
+        case ExprKind::Ident: {
+            auto *vd = static_cast<const IdentExpr &>(*cur).resolved;
+            return vd && vd->isConst;
+        }
+        case ExprKind::Member: case ExprKind::Arrow: base = static_cast<const MemberExpr &>(*cur).base.get(); break;
+        case ExprKind::Subscript: base = static_cast<const SubscriptExpr &>(*cur).base.get(); break;
+        case ExprKind::Deref: base = static_cast<const UnaryExpr &>(*cur).operand.get(); break;
+        default: return false;
+        }
+        if (!base || !base->type) return false;
+        if (base->type->kind == TypeKind::Reference) return !static_cast<const ReferenceType &>(*base->type).mut;
+        if (base->type->kind == TypeKind::Slice) return static_cast<const SliceType &>(*base->type).constElem;
+        if (base->type->kind == TypeKind::Pointer) return false;
+        cur = base;
+    }
+    return false;
+}
+
+void Sema::checkConstDecay(const Expr &e, const TypePtr &to) {
+    if (!e.type || !to || e.type->kind != TypeKind::Array || to->kind != TypeKind::Reference) return;
+    if (!static_cast<const ReferenceType &>(*to).mut) return;
+    if (isReadOnlyPlace(e)) {
+        auto *vd = constRoot(e);
+        diag_.error(e.loc, "cannot convert const array " + (vd ? "'" + vd->name + "' " : std::string()) +
+                    "to '" + to->str() + "', which could modify it");
+    }
+}
+
+void Sema::checkWritable(const Expr &e, SourceLocation loc, const char *what) {
+    if (auto *vd = constRoot(e))
+        diag_.error(loc, std::string("cannot ") + what + (e.kind == ExprKind::Ident ? " const variable '" : " part of const variable '") +
+                    vd->name + "'");
+    else if (e.isLValue && isReadOnlyPlace(e))
+        diag_.error(loc, std::string("cannot ") + what + " what a const reference or read-only slice refers to");
 }
 
 bool Sema::isVolatileLValue(const Expr &e) const {
@@ -4205,6 +4273,13 @@ TypePtr Sema::checkCall(CallExpr &e) {
                     for (auto &a : e.args) checkExpr(*a);
                     return makeError();
                 }
+                if (!methodFn->isConstMethod) {
+                    bool viaConstRef = baseTy->kind == TypeKind::Reference &&
+                                       !static_cast<ReferenceType &>(*baseTy).mut;
+                    if (viaConstRef || (baseTy->kind == TypeKind::Struct && isReadOnlyPlace(*mem.base)))
+                        diag_.error(e.loc, "cannot call '" + mem.field + "' on a const '" + displayType(structTy) +
+                                    "': the method may modify it (it isn't declared const)");
+                }
                 // An allocator's 'a.dealloc(p)' frees 'p' (see isDeallocCallName).
                 if (mem.field == "dealloc" && !e.args.empty()) e.memOp = CallExpr::MemOp::Dealloc;
                 auto newCallee = std::make_unique<IdentExpr>(methodFn->name, e.loc);
@@ -4304,6 +4379,7 @@ TypePtr Sema::checkCall(CallExpr &e) {
                 const TypePtr &paramTy = monoFn->params[i].type;
                 const TypePtr &argTy = argTypes[i];
                 if (!paramTy || !argTy || argTy->isError() || paramTy->isError()) continue;
+                checkConstDecay(*e.args[i], paramTy);
                 if (!canImplicitlyConvert(argTy, paramTy) &&
                     !cAbiSizeArgCompatible(e, argTy, paramTy) &&
                     !intLiteralFitsType(*e.args[i], paramTy) &&
@@ -4385,6 +4461,7 @@ TypePtr Sema::checkCall(CallExpr &e) {
         if (paramIdx < expected) argTy = coerceGenericFnValue(*e.args[i], argTy, ft->paramTypes[paramIdx]);
         if (paramIdx < expected &&
                 !argTy->isError() && !ft->paramTypes[paramIdx]->isError()) {
+            checkConstDecay(*e.args[i], ft->paramTypes[paramIdx]);
             if (!canImplicitlyConvert(argTy, ft->paramTypes[paramIdx]) &&
                 !cAbiSizeArgCompatible(e, argTy, ft->paramTypes[paramIdx]) &&
                 !intLiteralFitsType(*e.args[i], ft->paramTypes[paramIdx]) &&
@@ -4497,6 +4574,7 @@ TypePtr Sema::checkSlice(SliceExpr &e) {
     e.boundsCheckOmit = inUnsafeScope();
     if (baseTy->kind == TypeKind::Array) {
         elemTy = static_cast<ArrayType &>(*baseTy).element;
+        constElem = isReadOnlyPlace(*e.base);
     } else if (baseTy->kind == TypeKind::Pointer) {
         if (!inUnsafeScope())
             diag_.error(e.loc, "slicing a pointer requires 'unsafe' block");
@@ -4604,6 +4682,14 @@ TypePtr Sema::checkMember(MemberExpr &e) {
     return fd->type;
 }
 
+// Does going from 'from' to 'to' turn a 'const &T' into a '&T'?
+static bool dropsConst(const TypePtr &from, const TypePtr &to) {
+    if (from->kind != TypeKind::Reference || to->kind != TypeKind::Reference) return false;
+    auto &fr = static_cast<const ReferenceType &>(*from);
+    auto &tr = static_cast<const ReferenceType &>(*to);
+    return !fr.mut && tr.mut && !(tr.base && tr.base->kind == TypeKind::Function);
+}
+
 TypePtr Sema::checkCast(CastExpr &e) {
     e.targetType = resolveType(e.targetType);
 
@@ -4688,6 +4774,17 @@ TypePtr Sema::checkCast(CastExpr &e) {
                         e.targetType->str() + "' requires 'unsafe' block");
             }
         }
+        // Nor can a cast claim a longer lifetime than the reference has.
+        if (srcTy->kind == TypeKind::Reference && e.targetType->kind == TypeKind::Reference) {
+            Region from = static_cast<ReferenceType &>(*srcTy).region;
+            Region to   = static_cast<ReferenceType &>(*e.targetType).region;
+            if (from == Region::Stack && (to == Region::Static || to == Region::Heap || to == Region::Arena))
+                diag_.error(e.loc, "cast from '" + srcTy->str() + "' to '" + e.targetType->str() +
+                            "' claims a longer lifetime and requires 'unsafe' block");
+        }
+        if (dropsConst(srcTy, e.targetType))
+            diag_.error(e.loc, "cast from '" + srcTy->str() + "' to '" + e.targetType->str() +
+                        "' drops const and requires 'unsafe' block");
         bool isFuncRef = srcTy->kind == TypeKind::Reference &&
             static_cast<ReferenceType &>(*srcTy).base &&
             static_cast<ReferenceType &>(*srcTy).base->kind == TypeKind::Function;
@@ -4733,12 +4830,7 @@ TypePtr Sema::checkAssign(AssignExpr &e) {
     }
 
     // Check const assignment
-    if (e.lhs->kind == ExprKind::Ident) {
-        auto &ident = static_cast<IdentExpr &>(*e.lhs);
-        if (ident.resolved && ident.resolved->isConst) {
-            diag_.error(e.loc, "cannot assign to const variable '" + ident.name + "'");
-        }
-    }
+    checkWritable(*e.lhs, e.loc, "assign to");
 
     // Region escape: RHS &stack/&arena can't be assigned to variable with wider
     // scope. This also has to cover assignment through struct fields
@@ -4789,6 +4881,7 @@ TypePtr Sema::checkAssign(AssignExpr &e) {
 
     // Type compatibility
     if (!lhsTy->isError() && !rhsTy->isError() && !ptrStep) {
+        checkConstDecay(*e.rhs, lhsTy);
         if (!canImplicitlyConvert(rhsTy, lhsTy) &&
             !intLiteralFitsType(*e.rhs, lhsTy) &&
             !floatLitFitsType(*e.rhs, lhsTy)) {
@@ -5321,6 +5414,11 @@ std::string Sema::rawToRefHint(const TypePtr &from, const TypePtr &to) const {
            "convert it to '?" + to->str() + "' and check it with 'match')";
 }
 
+static TypePtr withConstRef(const TypePtr &t) {
+    auto &r = static_cast<const ReferenceType &>(*t);
+    return makeReference(r.base, r.region, r.nullable, /*mut=*/false, r.arenaName, r.pointeeVolatile);
+}
+
 bool Sema::canImplicitlyConvert(const TypePtr &from, const TypePtr &to) const {
     if (!from || !to) return false;
     if (from->isError() || to->isError()) return true; // suppress cascaded errors
@@ -5377,8 +5475,14 @@ bool Sema::canImplicitlyConvert(const TypePtr &from, const TypePtr &to) const {
         if (ff->variadic == tf->variadic && ff->paramTypes.size() == tf->paramTypes.size() &&
             sameSlot(ff->returnType, tf->returnType)) {
             bool ok = true;
-            for (size_t i = 0; i < ff->paramTypes.size() && ok; ++i)
-                ok = sameSlot(ff->paramTypes[i], tf->paramTypes[i]);
+            for (size_t i = 0; i < ff->paramTypes.size() && ok; ++i) {
+                const TypePtr &a = ff->paramTypes[i], &b = tf->paramTypes[i];
+                // A function that only reads through a parameter ('const
+                // &T') can stand in for one that may also write ('&T').
+                bool addsConst = a->kind == TypeKind::Reference && b->kind == TypeKind::Reference &&
+                                 dropsConst(a, b) && typeEqual(a, withConstRef(b));
+                ok = sameSlot(a, b) || addsConst;
+            }
             if (ok) return true;
         }
     }
@@ -5555,6 +5659,9 @@ bool Sema::canImplicitlyConvert(const TypePtr &from, const TypePtr &to) const {
         auto &tr = static_cast<const ReferenceType &>(*to);
         // Same region, same base, nullable compat: non-null → nullable is OK
         if (!typeEqual(fr.base, tr.base)) return false;
+        // 'const &T' never becomes '&T': that would let a write through the
+        // result reach memory promised read-only.
+        if (dropsConst(from, to)) return false;
         // Any region → Region::Extern ('&T'/'?&T', no declared region):
         // an outliving reference makes no lifetime claim, so it accepts
         // a reference from any other region (see Type.h's Region::Extern

@@ -76,7 +76,7 @@ struct AdamState {
 // (batch, channel) row's length axis independently) -- this is genuine
 // N-D-aware pooling via Tensor's existing arbitrary-ndim shape, not
 // limited to rank-2.
-&FloatTensor FloatTensor::maxpool1d(unsigned long kernel, unsigned long stride) const;
+&FloatTensor FloatTensor::maxpool1d(unsigned long kernel, unsigned long stride);
 &FloatTensor FloatTensor::avgpool1d(unsigned long kernel, unsigned long stride) const;
 
 // ══ Internal helpers (static — each including file gets its own copy) ═══════

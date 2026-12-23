@@ -154,7 +154,7 @@ static void gan_arena_restore_(?&TensorArena outer) {
 #define GAN_GP_EPS 0.01
 
 generic<T>
-static &FloatTensor gan_gp_core_(&T g, fn &FloatTensor(&T, const &FloatTensor, ?&FloatTensor) disc, const &FloatTensor xh,
+static &FloatTensor gan_gp_core_(&T g, fn &FloatTensor(&T, &FloatTensor, ?&FloatTensor) disc, const &FloatTensor xh,
                             ?&FloatTensor labels, float weight, &float value) {
     unsafe { tensor_host_raw_((FloatTensor*)xh); }
     unsigned long m;
@@ -364,7 +364,7 @@ static &FloatTensor dcgan_labels_(unsigned long m, ?&FloatTensor labels) {
     return FloatTensor::new_1d(m, 0);
 }
 
-static &FloatTensor dcgan_disc_(&Dcgan g, const &FloatTensor x, ?&FloatTensor labels) {
+static &FloatTensor dcgan_disc_(&Dcgan g, &FloatTensor x, ?&FloatTensor labels) {
     unsafe { tensor_host_raw_((FloatTensor*)x); }
     if (g.cfg.classes == 0UL) return g.disc.forward(x);
     unsigned long m;
@@ -380,7 +380,7 @@ static &FloatTensor dcgan_fake_(&Dcgan g, unsigned long m, ?&FloatTensor labels,
     return g.gen.forward(z);
 }
 
-struct GanLosses Dcgan::train_step(const &FloatTensor real, ?&FloatTensor labels) {
+struct GanLosses Dcgan::train_step(&FloatTensor real, ?&FloatTensor labels) {
     struct GanLosses out;
     out.d = (float)0.0;
     out.g = (float)0.0;
@@ -466,14 +466,14 @@ struct GanLosses Dcgan::train(const &Dataset data, unsigned long epochs, unsigne
     return out;
 }
 
-&FloatTensor Dcgan::score(const &FloatTensor x, ?&FloatTensor labels) {
+&FloatTensor Dcgan::score(&FloatTensor x, ?&FloatTensor labels) {
     int mode = self.disc.set_training(0);
     &FloatTensor s = dcgan_disc_(self, x, labels);
     self.disc.set_training(mode);
     return s;
 }
 
-&FloatTensor dcgan_gradient_penalty_(&Dcgan g, const &FloatTensor xh, ?&FloatTensor labels, &float value) {
+&FloatTensor dcgan_gradient_penalty_(&Dcgan g, &FloatTensor xh, ?&FloatTensor labels, &float value) {
     return gan_gp_core_(g, dcgan_disc_, xh, labels, g.cfg.gpWeight, value);
 }
 

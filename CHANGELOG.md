@@ -7,6 +7,34 @@ release tags.
 
 ## [Unreleased]
 
+### Breaking
+
+- **`const` is enforced through references, slices and methods.** `&x` of a
+  const object is a `const &T`, a slice of one is a `[]const T`, a
+  `const &T` no longer converts to `&T`, elements and fields of const
+  objects can't be assigned, and a method that isn't declared `const` can't
+  be called on one. Before, `set(&x)` changed a `const int x`, and crashed
+  on a `static const` one. To fix the new errors, declare the parameter
+  `const &T` (or the method `const`) where it only reads. A function that
+  takes `const &T` still fits a callback type that passes `&T`.
+- **Slices are checked for how long their memory lives.** Returning a slice
+  of a local array (directly, in a struct, or through a call), leaving one
+  in a global or in the caller's memory, and using one after its block ended
+  are errors, as they were for references. So is using a container's slice
+  or reference after the container may have grown or was dropped
+  (`Vec::as_slice()` then `push()`, `String::as_bytes()` then `drop()`).
+- A struct holding a `&stack` reference to a local can't be returned.
+- Casting a `&stack` reference to `&static`, `&heap` or `&arena<R>`, or a
+  `const &T` to `&T`, requires `unsafe`.
+- `std/ml`: functions that record their inputs in the autograd graph
+  (`tensor_conv2d`, the losses, `forward()`, ...) take `&FloatTensor`, not
+  `const &FloatTensor`, since `backward()` writes the inputs' gradients.
+
+### Fixed
+
+- `GuiTypeface::load_memory()` with an empty buffer kept a pointer to its
+  own stack; `LFQueue::drop()` read its slice after freeing it.
+
 ## [1.0.0-beta-7] - 2026-10-27
 
 ### Fixed

@@ -41,7 +41,7 @@ struct DiTBlock {
     &FloatTensor WadaLN; // [dModelCond, 6*dModel]
     unsigned long numHeads;
 
-    &FloatTensor forward(const &FloatTensor x, const &FloatTensor c) const;
+    &FloatTensor forward(&FloatTensor x, const &FloatTensor c) const;
     // Parameterized (module.h): every weight tensor.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
@@ -66,7 +66,7 @@ struct JiTBlock {
     &FloatTensor W2; &FloatTensor b2;
     unsigned long numHeads;
 
-    &FloatTensor forward(const &FloatTensor x) const;
+    &FloatTensor forward(&FloatTensor x) const;
     // Parameterized (module.h): every weight tensor.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;

@@ -72,13 +72,13 @@ struct Rng {
 // ── Losses (each returns a 1-element tensor, averaged over elements) ─────────
 &FloatTensor tensor_mse_loss(const &FloatTensor pred, const &FloatTensor target);
 // 0.5 d^2 for |d| <= delta, else delta (|d| - delta/2). Gradient to pred only.
-&FloatTensor tensor_huber_loss(const &FloatTensor pred, const &FloatTensor target, float delta);
+&FloatTensor tensor_huber_loss(&FloatTensor pred, &FloatTensor target, float delta);
 // Binary cross-entropy of sigmoid(logits) against targets in [0, 1],
 // computed from the logits so it never takes log(0). Gradient to logits only.
-&FloatTensor tensor_bce_logits_loss(const &FloatTensor logits, const &FloatTensor target);
+&FloatTensor tensor_bce_logits_loss(&FloatTensor logits, &FloatTensor target);
 // Softmax cross-entropy of logits [m, classes] against m class indices,
 // averaged over rows. Gradient to logits only.
-&FloatTensor tensor_cross_entropy_loss(const &FloatTensor logits, const &FloatTensor labels);
+&FloatTensor tensor_cross_entropy_loss(&FloatTensor logits, &FloatTensor labels);
 // Fraction of rows whose argmax equals the label.
 float   tensor_accuracy(const &FloatTensor logits, const &FloatTensor labels);
 
@@ -106,7 +106,7 @@ struct Mlp {
     int act;
     int outAct;
 
-    &FloatTensor forward(const &FloatTensor x) const;   // [batch, inDim] -> [batch, outDim]
+    &FloatTensor forward(&FloatTensor x) const;   // [batch, inDim] -> [batch, outDim]
     // Parameterized (module.h): the trained tensors, and what a copy or a file carries.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;

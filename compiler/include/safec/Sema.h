@@ -146,6 +146,15 @@ private:
     // Is 'e' (an already-checked lvalue) volatile-qualified? See
     // CodeGen::isVolatileLValue, which mirrors this for code generation.
     bool isVolatileLValue(const Expr &e) const;
+    // The const variable whose own storage 'e' names (x, x.f, x[i] for a
+    // const x), or null: also null once a reference, pointer or slice is
+    // followed, since then that one's mutability applies.
+    const VarDecl *constRoot(const Expr &e) const;
+    // Writing to the place 'e' is forbidden: it is (part of) a const variable,
+    // or is reached through a 'const &T' or a '[]const T'.
+    bool isReadOnlyPlace(const Expr &e) const;
+    void checkConstDecay(const Expr &e, const TypePtr &to);   // a const array decaying to '&T'
+    void checkWritable(const Expr &e, SourceLocation loc, const char *what);
     TypePtr checkDeref(UnaryExpr &e);
     TypePtr checkNew(NewExpr &e);
     TypePtr checkTupleLit(TupleLitExpr &e);

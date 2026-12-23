@@ -332,8 +332,9 @@ int GuiTypeface::load_memory_index_n_(const &unsigned char bytes, unsigned long 
 
 int GuiTypeface::load_memory_index([]const unsigned char bytes_s, int index, int flags) {
     unsigned long size = (unsigned long)bytes_s.len;
-    unsigned char bytes_d_[1];
-    const &unsigned char bytes = &bytes_d_[0];
+    // Kept by the typeface (which rejects size 0, but may hold the pointer).
+    static unsigned char empty_[1];
+    const &unsigned char bytes = &empty_[0];
     if (bytes_s.len > 0UL) { unsafe { bytes = (const &unsigned char)bytes_s.ptr; } }
     return self.load_memory_index_n_(bytes, size, index, flags);
 }
@@ -344,8 +345,9 @@ int GuiTypeface::load_memory_n_(const &unsigned char bytes, unsigned long size, 
 
 int GuiTypeface::load_memory([]const unsigned char bytes_s, int flags) {
     unsigned long size = (unsigned long)bytes_s.len;
-    unsigned char bytes_d_[1];
-    const &unsigned char bytes = &bytes_d_[0];
+    // Kept by the typeface (which rejects size 0, but may hold the pointer).
+    static unsigned char empty_[1];
+    const &unsigned char bytes = &empty_[0];
     if (bytes_s.len > 0UL) { unsafe { bytes = (const &unsigned char)bytes_s.ptr; } }
     return self.load_memory_n_(bytes, size, flags);
 }

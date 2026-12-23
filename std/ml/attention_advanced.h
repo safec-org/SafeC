@@ -85,7 +85,7 @@ struct EgMla {
 // cyclically rotates rows before windowing and rotates the result back
 // after, so windows at the boundary contain rows from both original
 // neighbors on the next layer.
-&FloatTensor windowed_attention_forward(const &FloatTensor Q, const &FloatTensor K, const &FloatTensor V,
+&FloatTensor windowed_attention_forward(&FloatTensor Q, &FloatTensor K, &FloatTensor V,
                                     unsigned long windowSize, unsigned long shift);
 
 // ── Gated DeltaNet ────────────────────────────────────────────────────────────

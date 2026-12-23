@@ -78,6 +78,7 @@ namespace {
 constexpr uint8_t kFreed = 1;   // std::dealloc() may have freed it
 constexpr uint8_t kReset = 2;   // an arena reset/destroy/free_to may have invalidated it
 constexpr uint8_t kMoved = 4;   // an element reference whose buffer a realloc may have moved
+constexpr uint8_t kScope = 8;   // points into a local variable whose block has ended
 constexpr int kMaxDerefs = 3;   // deeper entry paths share one collapsed object
 constexpr int kMaxIters  = 200;
 
@@ -232,6 +233,18 @@ const ReferenceType *refOf(const TypePtr &t0) {
     if (t->kind == TypeKind::Reference) return static_cast<const ReferenceType *>(t.get());
     if (t->kind == TypeKind::Optional) return refOf(static_cast<OptionalType &>(*t).inner);
     return nullptr;
+}
+bool isSliceTy(const TypePtr &t0) {
+    TypePtr t = stripNewtype(t0);
+    if (t && t->kind == TypeKind::Optional) return isSliceTy(static_cast<OptionalType &>(*t).inner);
+    return t && t->kind == TypeKind::Slice;
+}
+// A checked pointer: a data reference or a slice (not a raw pointer, whose
+// lifetime is the programmer's business, nor a function reference).
+bool isBorrowTy(const TypePtr &t) {
+    const ReferenceType *rt = refOf(t);
+    if (rt) return !(rt->base && rt->base->kind == TypeKind::Function);
+    return isSliceTy(t);
 }
 bool isRawPtr(const TypePtr &t0) {
     TypePtr t = stripNewtype(t0);
@@ -453,6 +466,7 @@ private:
     void freshAlloc(int mr, int old, const std::string &region);
     void freeObjs(const VSet &v);
     void moveObjs(const VSet &v);
+    void staleBorrows(const VSet &v);
     void resetRegion(const std::string &region, bool fromUnknownMark);
     void freeTo(const std::string &region, const VSet &marks);
     State join(const State &a, const State &b);
@@ -524,6 +538,8 @@ private:
     bool isDtor_ = false;          // fn_ is drop() or a 'consume' method
     bool refDropReported_ = false;
     void refDropCheck(const Expr *place, SourceLocation loc);
+    void scopeEnd(const std::vector<int> &locals);
+    void escapeCheck(SourceLocation loc);
     int selfObj_ = -1;             // the object *self is, in a destructor
     std::set<std::string> dtorFields_;   // fields of *self a destructor drops or moves
     SourceLocation endLoc_;
@@ -547,7 +563,7 @@ private:
     bool keptByDefer(int obj) const;
     std::string ownDesc(int obj, const std::string &path) const;
     std::string danglingIn(const VSet &v) const;
-    void ownCheckVal(const Expr &e, const VSet &v);
+    bool ownCheckVal(const Expr &e, const VSet &v);
     void ownCheckObjTokens(int obj, SourceLocation loc);
     int ownToken(const Expr &site, const std::vector<OwnKey> &owners);
     void ownEndFunction();
@@ -562,12 +578,23 @@ public:
     FlowDriver(DiagEngine &diag, const std::vector<FunctionDecl *> &fns, const Sema &sema)
         : sema(sema), diag_(diag), fns_(fns) {}
     const Sema &sema;
+    // Type checking already failed: its own region errors cover '&stack'
+    // references leaving their scope, so don't report those twice.
+    bool hadErrors = false;
     void run();
     FunctionDecl *bodyOf(FunctionDecl *fd) const {
         if (!fd) return nullptr;
         if (fd->body && checked_.count(fd)) return fd;
         auto it = byName_.find(fd->name);
         return it == byName_.end() ? nullptr : it->second;
+    }
+    // The type of a global or static ('g:name', as in Walker::varObj).
+    TypePtr globalType(const std::string &root) const {
+        auto it = globals_.find(root);
+        return it == globals_.end() ? nullptr : it->second;
+    }
+    static std::string globalRoot(const VarDecl *vd) {
+        return "g:" + vd->name + (vd->isGlobal ? "" : "@" + ptrKey(vd));
     }
     const Summary *summaryOf(FunctionDecl *fd) const {
         auto it = sums_.find(fd);
@@ -585,6 +612,7 @@ private:
     std::set<const FunctionDecl *> checked_;
     std::unordered_map<FunctionDecl *, Summary> sums_;
     std::unordered_map<FunctionDecl *, int> scc_;
+    std::unordered_map<std::string, TypePtr> globals_;
 };
 
 bool Walker::mustDrop(const TypePtr &t) const { return drv_.sema.isMustDrop(t); }
@@ -708,7 +736,7 @@ int Walker::intern(const std::string &key, const ObjInfo &info) {
 
 int Walker::varObj(const VarDecl *vd) {
     if (vd->isGlobal || vd->isStatic) {
-        std::string root = "g:" + vd->name + (vd->isGlobal ? "" : "@" + ptrKey(vd));
+        std::string root = FlowDriver::globalRoot(vd);
         ObjInfo oi = objInfo(OK::Global);
         oi.ep = root;
         return intern("G" + root, oi);
@@ -1266,7 +1294,7 @@ VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Ex
         return opaqueResult(*site, ty).v;
     const ReferenceType *rt = refOf(ty);
     bool saved = recordUses_;
-    recordUses_ = rt != nullptr;
+    recordUses_ = rt != nullptr || isSliceTy(ty);
     VSet out;
     for (auto &c : cells) vsUnion(out, lookup(cur_, c.obj, c.path, rt));
     recordUses_ = saved;
@@ -1277,13 +1305,25 @@ VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Ex
 void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string &name) {
     if (quiet_ || unsafe_ || !cur_.live) return;
     const ReferenceType *rt = refOf(e.type);
-    if (!rt) return;
+    bool slice = !rt && isSliceTy(e.type);
+    if (!rt && !slice) return;
     uint8_t b = vsBits(v);
     if (!b) return;
+    if (b & kScope) {
+        // A defer runs at the function's end, where every local still has
+        // its storage.
+        if (inDefer_ || (rt && drv_.hadErrors)) return;
+        std::string var = "a local variable";
+        for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
+        report(e.loc, "use of " + (form == 0 ? "'" + name + "'" : std::string("a value read through ") +
+                          (form == 1 ? "a struct field/array element" : "a reference")) +
+                          " (a " + (slice ? "slice of " : "reference to ") + var + ") after " + var + " went out of scope");
+        return;
+    }
     bool heapCause = (b & (kFreed | kMoved)) != 0;
     std::string region;
     if (!heapCause) {
-        if (rt->region == Region::Arena) region = rt->arenaName;
+        if (rt && rt->region == Region::Arena) region = rt->arenaName;
         for (auto &x : v)
             if (region.empty() && (x.bits & kReset)) region = objs_[canonBase(x.obj)].region;
     }
@@ -1292,6 +1332,12 @@ void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string
         : "arena_reset<" + region + ">(), arena_destroy<" + region + ">(), or arena_free_to<" +
               region + ">() invalidated it";
     std::string what;
+    if (slice) {
+        report(e.loc, "use of " + (form == 0 ? "'" + name + "' (a slice of " : std::string("a slice read through ") +
+                          (form == 1 ? "a struct field/array element" : "a reference") + " (of ") +
+                          (heapCause ? std::string("a &heap allocation") : "arena<" + region + ">") + ") after " + after);
+        return;
+    }
     if (form == 0) {
         if (heapCause && rt->region == Region::Heap) what = "'" + name + "' (&heap reference)";
         else if (!heapCause && rt->region == Region::Arena) what = "'" + name + "' (&arena<" + region + "> reference)";
@@ -1485,8 +1531,7 @@ EV Walker::rval(Expr &e) {
         ownUse(cells, e.loc, false);
         if (isAgg(e.type)) { r.agg = true; r.cells = cells; return r; }
         r.v = load(cells, e.type);
-        checkLoad(e, r.v, 0, id.name);
-        ownCheckVal(e, r.v);
+        if (!ownCheckVal(e, r.v) || !isSliceTy(e.type)) checkLoad(e, r.v, 0, id.name);
         return r;
     }
     case ExprKind::Member: case ExprKind::Arrow: case ExprKind::Subscript: case ExprKind::Deref: {
@@ -1503,8 +1548,7 @@ EV Walker::rval(Expr &e) {
         ownUse(cells, e.loc, false);
         if (isAgg(e.type)) { r.agg = true; r.cells = cells; return r; }
         r.v = load(cells, e.type, &e);
-        checkLoad(e, r.v, e.kind == ExprKind::Deref ? 2 : 1, "");
-        ownCheckVal(e, r.v);
+        if (!ownCheckVal(e, r.v) || !isSliceTy(e.type)) checkLoad(e, r.v, e.kind == ExprKind::Deref ? 2 : 1, "");
         return r;
     }
     case ExprKind::AddrOf: {
@@ -1699,9 +1743,16 @@ EV Walker::rval(Expr &e) {
         auto &se = static_cast<SliceExpr &>(e);
         TypePtr bt = stripNewtype(se.base->type);
         if (bt && bt->kind == TypeKind::Array) {
-            for (auto &c : lval(*se.base)) vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), 0);
+            for (auto &c : lval(*se.base)) vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), c.bits);
         } else {
-            r.v = rval(*se.base).v;
+            VSet v = rval(*se.base).v;
+            bool slice = bt && bt->kind == TypeKind::Slice;
+            const ReferenceType *rt = refOf(bt);
+            bool array = rt && stripNewtype(rt->base) && stripNewtype(rt->base)->kind == TypeKind::Array;
+            // Part of a buffer reached through a pointer or a reference: like
+            // '&buf[i]', it dangles once the buffer is freed or moved.
+            for (auto &x : v)
+                vsAdd(r.v, slice ? x.obj : array ? viewObj(x.obj, "[*]") : elemView(x.obj), x.bits);
         }
         if (se.start) rval(*se.start);
         if (se.end) rval(*se.end);
@@ -1864,21 +1915,28 @@ static bool isNoReturnCallee(const FunctionDecl *fd) {
     return false;
 }
 
-// See evalCall: does a method's reference result default to borrowing
+// See evalCall: does a method's reference or slice result default to borrowing
 // from its receiver (p0)?
-static bool elidesToSelf(const FunctionDecl &fd, const Summary &s) {
+static bool elidesToSelf(const FunctionDecl &fd, const Summary *sp) {
     TypePtr rt = fd.returnType;
     while (rt && rt->kind == TypeKind::Optional) rt = static_cast<OptionalType &>(*rt).inner;
-    if (!rt || rt->kind != TypeKind::Reference) return false;
-    auto &ref = static_cast<ReferenceType &>(*rt);
-    if (ref.region != Region::Extern && ref.region != Region::Unknown) return false;
-    if (ref.base && ref.base->kind == TypeKind::Function) return false;
+    if (!rt || (rt->kind != TypeKind::Reference && rt->kind != TypeKind::Slice)) return false;
+    if (rt->kind == TypeKind::Reference) {
+        auto &ref = static_cast<ReferenceType &>(*rt);
+        if (ref.region != Region::Extern && ref.region != Region::Unknown) return false;
+        if (ref.base && ref.base->kind == TypeKind::Function) return false;
+    }
     for (size_t i = 1; i < fd.params.size(); ++i) {
         TypePtr pt = fd.params[i].type;
         while (pt && pt->kind == TypeKind::Optional) pt = static_cast<OptionalType &>(*pt).inner;
         if (pt && (pt->kind == TypeKind::Reference || pt->kind == TypeKind::Pointer || pt->kind == TypeKind::Slice))
             return false;
     }
+    // No body here: the signature is all there is. A const method can't
+    // hand out a mutable reference into itself, so that one is taken to be
+    // new memory.
+    if (!sp) return rt->kind == TypeKind::Slice || !fd.isConstMethod || !static_cast<ReferenceType &>(*rt).mut;
+    const Summary &s = *sp;
     bool any = false;
     auto fresh = [&](const std::vector<Term> &ts) {
         for (auto &t : ts) { if (t.kind != 'F') return false; any = true; }
@@ -1972,8 +2030,8 @@ EV Walker::evalCall(CallExpr &e) {
     if (e.callee && e.callee->kind == ExprKind::Ident) fd = static_cast<IdentExpr &>(*e.callee).resolvedFn;
     // A method on an owned receiver returning a reference into it borrows
     // from it: the callee's summary says its result points into memory
-    // reached from its 'self' (p0). A callee without a body here gives no
-    // such link (its result might be fresh memory).
+    // reached from its 'self' (p0). A callee without a body here is judged by
+    // its signature alone (elision, below).
     bool intoSelf = false;
     if (!callOwners_.empty() && holdsRefs(drv_.sema, e.type)) {
         FunctionDecl *callee = drv_.bodyOf(fd);
@@ -1996,8 +2054,10 @@ EV Walker::evalCall(CallExpr &e) {
             // of raw memory: a container's buffer) and taking no other
             // reference borrows from its receiver. '&heap'/'&static'
             // results claim their own lifetime and are left alone.
-            if (!intoSelf && callee->isMethod && !callee->isStaticMethod && elidesToSelf(*callee, *s))
+            if (!intoSelf && callee->isMethod && !callee->isStaticMethod && elidesToSelf(*callee, s))
                 intoSelf = true;
+        } else if (fd && !callee && fd->isMethod && !fd->isStaticMethod && elidesToSelf(*fd, nullptr)) {
+            intoSelf = true;
         }
     }
     if (intoSelf) {
@@ -2179,8 +2239,53 @@ EV Walker::evalCallInner(CallExpr &e) {
 
     FunctionDecl *callee = drv_.bodyOf(fd);
     const Summary *s = callee ? drv_.summaryOf(callee) : nullptr;
-    if (!s) return opaqueResult(e, e.type);
+    if (!s) {
+        if (!fd) return opaqueResult(e, e.type);
+        // No body here (compiled separately): go by the signature. A call
+        // that may modify an owning value may move its buffer, so what was
+        // borrowed from it is stale; a method's plain reference or slice
+        // result borrows from its receiver.
+        for (size_t i = 0; i < args.size() && i < fd->params.size(); ++i) {
+            const ReferenceType *rt = refOf(fd->params[i].type);
+            if (rt && rt->mut && mustDrop(rt->base)) staleBorrows(args[i].v);
+        }
+        if (fd->isMethod && !fd->isStaticMethod && !args.empty() && !fd->params.empty() &&
+            isBorrowTy(e.type) && elidesToSelf(*fd, nullptr)) {
+            const ReferenceType *rt = refOf(fd->params[0].type);
+            if (rt && mustDrop(rt->base) && !args[0].v.empty()) {
+                for (auto &x : args[0].v) vsAdd(r.v, elemView(x.obj), x.bits);
+                return r;
+            }
+        }
+        return opaqueResult(e, e.type);
+    }
     return applySummary(e, callee, *s, args);
+}
+
+// The values 'v' points to may have been changed by code the checker can't
+// see: element references and slices borrowed from them may dangle.
+void Walker::staleBorrows(const VSet &v) {
+    std::vector<std::pair<int, std::string>> places;
+    for (auto &e : v) {
+        if (isTrusted(e.obj) || isElemView(e.obj)) continue;
+        places.push_back({canonBase(e.obj), objs_[e.obj].kind == OK::View ? objs_[e.obj].prefix : ""});
+    }
+    if (places.empty()) return;
+    auto fix = [&](VSet &vs) {
+        for (auto &x : vs) {
+            if (!isElemView(x.obj)) continue;
+            const std::string &p = objs_[x.obj].prefix;
+            for (auto &pl : places)
+                if (canonBase(x.obj) == pl.first && p.compare(0, pl.second.size(), pl.second) == 0 &&
+                    std::strchr(".[@", p[pl.second.size()]))
+                    x.bits |= kMoved;
+        }
+    };
+    for (auto &om : cur_.mem) {
+        for (auto &kv : om.second.vals) fix(kv.second);
+        fix(om.second.any);
+    }
+    for (auto &d : cur_.deep) fix(d.second.vals);
 }
 
 // A call's fresh objects are named by the call site plus the callee's own
@@ -2864,6 +2969,7 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
     // the function body's own locals are gone.
     if (f.s != fn_.body.get() && !cur_.lent.empty())
         for (int obj : f.locals) lendExit(obj, loc);
+    if (f.s != fn_.body.get() && cur_.live) scopeEnd(f.locals);
     for (int obj : f.objs) {
         bool keep = keptByDefer(obj);
         bool haveLive = false, haveMixed = false;
@@ -2915,7 +3021,7 @@ std::string Walker::danglingIn(const VSet &v) const {
         for (auto &k : t->second) {
             // Pointing straight into the owner: its own use check reports it.
             bool direct = false;
-            for (auto &x : v) if (canonBase(x.obj) == k.first) direct = true;
+            for (auto &x : v) if (canonBase(x.obj) == k.first && !isElemView(x.obj)) direct = true;
             if (direct) continue;
             auto o = cur_.own.find(k);
             if (o == cur_.own.end() || (o->second & kOGone)) {
@@ -2928,13 +3034,14 @@ std::string Walker::danglingIn(const VSet &v) const {
     return "";
 }
 
-void Walker::ownCheckVal(const Expr &e, const VSet &v) {
-    if (quiet_ || unsafe_ || !cur_.live || cur_.tok.empty()) return;
+bool Walker::ownCheckVal(const Expr &e, const VSet &v) {
+    if (quiet_ || unsafe_ || !cur_.live || cur_.tok.empty()) return false;
     std::string why = danglingIn(v);
-    if (!why.empty())
-        reportN(e.loc, "use of a reference borrowed from " + why.substr(0, why.find('\'', 1) + 1) + " after " +
-                           why + " (it points into that value)",
-                {});
+    if (why.empty()) return false;
+    reportN(e.loc, "use of a reference borrowed from " + why.substr(0, why.find('\'', 1) + 1) + " after " +
+                       why + " (it points into that value)",
+            {});
+    return true;
 }
 
 void Walker::ownCheckObjTokens(int obj, SourceLocation loc) {
@@ -3002,12 +3109,127 @@ void Walker::ownBind(const MatchPattern &p, SourceLocation loc) {
 }
 
 
+// ── References and slices to locals ─────────────────────────────────────────
+// The locals of a block that just ended: every pointer to one of them left
+// behind in the state is dangling now (kScope, reported when it is read).
+void Walker::scopeEnd(const std::vector<int> &locals) {
+    if (locals.empty()) return;
+    std::set<int> gone(locals.begin(), locals.end());
+    auto fix = [&](VSet &v) { for (auto &e : v) if (gone.count(canonBase(e.obj))) e.bits |= kScope; };
+    for (auto &om : cur_.mem) {
+        for (auto &kv : om.second.vals) fix(kv.second);
+        fix(om.second.any);
+    }
+    for (auto &d : cur_.deep) fix(d.second.vals);
+}
+
+// The types a cell path can lead to from a value of type 't0' ('.|', a
+// union, leads to every member's), and '*' to what a pointer points to.
+static std::vector<TypePtr> typesAt(const TypePtr &t0, const std::string &path) {
+    std::vector<TypePtr> cur{t0};
+    for (size_t i = 0; i < path.size() && !cur.empty();) {
+        size_t j = i + 1;
+        if (path[i] == '[') j = std::min(path.find(']', i), path.size() - 1) + 1;
+        else if (path[i] == '.') while (j < path.size() && !std::strchr(".[*~@", path[j])) ++j;
+        std::string sel = path.substr(i, j - i);
+        std::vector<TypePtr> next;
+        for (auto &c : cur) {
+            TypePtr t = stripNewtype(c);
+            while (t && t->kind == TypeKind::Optional) t = stripNewtype(static_cast<OptionalType &>(*t).inner);
+            if (!t) continue;
+            if (sel == "@") next.push_back(t);
+            else if (sel == "*") {
+                if (t->kind == TypeKind::Reference) next.push_back(static_cast<ReferenceType &>(*t).base);
+                else if (t->kind == TypeKind::Pointer) next.push_back(static_cast<PointerType &>(*t).base);
+                else if (t->kind == TypeKind::Slice) next.push_back(static_cast<SliceType &>(*t).element);
+            } else if (sel[0] == '[') {
+                next.push_back(t->kind == TypeKind::Array ? static_cast<ArrayType &>(*t).element : t);
+            } else if (sel[0] == '.') {
+                std::string f = sel.substr(1);
+                if (t->kind == TypeKind::Tuple) {
+                    auto &tt = static_cast<TupleType &>(*t);
+                    size_t k = f.empty() || !isdigit((unsigned char)f[0]) ? tt.elementTypes.size() : std::stoul(f);
+                    if (k < tt.elementTypes.size()) next.push_back(tt.elementTypes[k]);
+                } else if (t->kind == TypeKind::Struct) {
+                    for (auto &fd : static_cast<StructType &>(*t).fields)
+                        if (f == "|" || fd.name == f || (fd.name.empty() && f == "#" + std::to_string(fd.index)))
+                            next.push_back(fd.type);
+                }
+            }
+        }
+        cur = std::move(next);
+        i = j;
+    }
+    return cur;
+}
+
+// At a return: a reference or slice to a local (or a by-value parameter, or
+// a temporary) in the returned value, or left in memory the caller can see,
+// points to storage that ends here.
+void Walker::escapeCheck(SourceLocation loc) {
+    if (quiet_ || unsafe_ || !cur_.live) return;
+    std::set<std::pair<int, int>> seen;    // (object scanned, root)
+    std::set<int> reported;
+    // Cells of 'obj', whose contents have type 'ty'.
+    std::function<void(int, const TypePtr &, int, int)> scan = [&](int obj, const TypePtr &ty, int root, int depth) {
+        if (!ty || depth > 8 || !seen.insert({obj, root}).second) return;
+        auto it = cur_.mem.find(obj);
+        if (it == cur_.mem.end()) return;
+        auto value = [&](const VEnt &e, const TypePtr &t) {
+            if (!isBorrowTy(t) || (drv_.hadErrors && refOf(t))) return;
+            int b = canonBase(e.obj);
+            const ObjInfo &oi = objs_[b];
+            if (oi.kind == OK::Local || oi.kind == OK::Temp) {
+                if (!reported.insert(b).second) return;
+                std::string what = std::string("a ") + (isSliceTy(t) ? "slice of " : "reference to ") + objName(b);
+                if (root == retObj_)
+                    reportN(loc, "cannot return " + what + ", whose storage ends when this function returns", {});
+                else
+                    reportN(loc, what + " is still stored " +
+                                     (objs_[root].kind == OK::Global ? "in a global or static variable"
+                                                                     : "in memory the caller can see") +
+                                     " when this function returns, but the storage of " + objName(b) + " ends here",
+                            {});
+                return;
+            }
+            if (oi.kind == OK::Alloc && !(e.bits & (kFreed | kReset)))
+                for (auto &pt : typesAt(t, "*")) scan(b, pt, root, depth + 1);
+        };
+        for (auto &kv : it->second.vals)
+            for (auto &t : typesAt(ty, kv.first))
+                for (auto &e : kv.second) value(e, t);
+    };
+    scan(retObj_, fn_.returnType, retObj_, 0);
+    std::vector<int> roots;
+    for (auto &om : cur_.mem) roots.push_back(om.first);
+    for (int o : roots) {
+        const ObjInfo &oi = objs_[o];
+        if (oi.kind == OK::Global) {
+            scan(o, drv_.globalType(oi.ep), o, 0);
+        } else if (oi.kind == OK::Ext && !oi.collapsed && epRooted(oi.ep)) {
+            size_t i = oi.ep.find_first_of(".[*~", 1);
+            std::string rest = i == std::string::npos ? "" : oi.ep.substr(i);
+            std::string rootName = oi.ep.substr(0, i);
+            TypePtr rt;
+            if (rootName[0] == 'g') rt = drv_.globalType(rootName);
+            else {
+                size_t k = std::stoul(rootName.substr(1));
+                if (k < fn_.params.size()) rt = fn_.params[k].type;
+            }
+            for (auto &t : typesAt(rt, rest + "*")) scan(o, t, o, 0);
+        }
+    }
+}
+
 // ── Scoped threads ──────────────────────────────────────────────────────────
 // spawn_scoped(f, &x) lends x to the new thread until join(h) (or the
 // function's return, where CodeGen joins every scoped thread): meanwhile
 // this thread may not use x (only read it, for a const lend), drop it,
 // free it, or let it go out of scope.
 std::string Walker::objName(int obj) const {
+    int p = objs_[obj].param;
+    if (p >= 0 && p < (int)fn_.params.size()) return "parameter '" + fn_.params[p].name + "'";
+    if (objs_[obj].kind == OK::Temp) return "a temporary";
     auto l = locals_.find(obj);
     if (l != locals_.end()) return "'" + l->second.name + "'";
     auto o = ownVars_.find(obj);
@@ -3076,7 +3298,7 @@ void Walker::doReturn(bool isError) {
         curPos_ = savedPos;
     }
     --inDefer_;
-    if (cur_.live) { ownFlush(); ownEndFunction(); }
+    if (cur_.live) { ownFlush(); escapeCheck(endLoc_); ownEndFunction(); }
     cur_.lent.clear();   // CodeGen joins every scoped thread on the way out
     exit_ = join(exit_, cur_);
     cur_ = std::move(saved);
@@ -3627,6 +3849,9 @@ void FlowDriver::run() {
     for (auto *fn : fns_) {
         auto &out = calls[fn];
         visitStmt(fn->body.get(), [](Stmt &) {}, [&](Expr &e) {
+            if (e.kind == ExprKind::Ident)
+                if (auto *vd = static_cast<IdentExpr &>(e).resolved; vd && (vd->isGlobal || vd->isStatic))
+                    globals_.emplace(globalRoot(vd), vd->type);
             FunctionDecl *t = nullptr;
             if (e.kind == ExprKind::Call) {
                 auto &c = static_cast<CallExpr &>(e);
@@ -3698,7 +3923,9 @@ void FlowDriver::run() {
 } // namespace
 
 void Sema::checkMemoryFlow() {
-    FlowDriver(diag_, checkedFns_, *this).run();
+    FlowDriver d(diag_, checkedFns_, *this);
+    d.hadErrors = diag_.hasErrors();
+    d.run();
 }
 
 } // namespace safec

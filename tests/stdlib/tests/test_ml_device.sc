@@ -290,7 +290,7 @@ static void w_norm_() {
     ar.free(); opt.free(); ln.free(); W.free(); x.free(); t.free();
 }
 
-static &FloatTensor cn_clf_(&ConvNet n, const &FloatTensor x, const &FloatTensor y) { return tensor_cross_entropy_loss(n.forward(x), y); }
+static &FloatTensor cn_clf_(&ConvNet n, &FloatTensor x, &FloatTensor y) { return tensor_cross_entropy_loss(n.forward(x), y); }
 
 static void cn_fit_(&ConvNet n, &Dataset d) {
     struct Optimizer opt = Optimizer::new(OPT_ADAM, (float)0.003);
@@ -356,7 +356,7 @@ struct TinyLm {
     struct Mlp ffn;
 };
 
-static &FloatTensor lm_loss_(&TinyLm m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor lm_loss_(&TinyLm m, const &FloatTensor x, &FloatTensor y) {
     &FloatTensor h = tensor_add(tensor_gather_rows(m.E, x), m.P);
     &FloatTensor h1 = tensor_add(h, m.mha.forward(m.ln1.forward(h)));
     &FloatTensor h2 = tensor_add(h1, m.ffn.forward(m.ln2.forward(h1)));
@@ -412,7 +412,7 @@ struct DitModel {
     &FloatTensor c;   // [1, condDim], fixed
 };
 
-static &FloatTensor dit_loss_(&DitModel m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor dit_loss_(&DitModel m, &FloatTensor x, const &FloatTensor y) {
     return tensor_mse_loss(m.blk.forward(x, m.c), y);
 }
 

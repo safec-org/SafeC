@@ -69,16 +69,16 @@ struct Conv2dSpec {
 // x is [batch, inC*inH*inW] (a 1D tensor is one image). Each returns
 // [batch, outC*outH*outW] and records its backward edge to x, weight and
 // bias, like tensor_add does. outC is bias's size.
-&FloatTensor tensor_conv2d_ex(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv2d_ex(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                          unsigned long inC, unsigned long inH, unsigned long inW, const &Conv2dSpec spec);
-&FloatTensor tensor_conv_transpose2d_ex(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv_transpose2d_ex(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                                    unsigned long inC, unsigned long inH, unsigned long inW, const &Conv2dSpec spec);
 // The common case: kH x kW kernel, one stride and padding for both axes.
-&FloatTensor tensor_conv2d(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv2d(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                       unsigned long inC, unsigned long inH, unsigned long inW,
                       unsigned long kH, unsigned long kW,
                       unsigned long stride, unsigned long padding);
-&FloatTensor tensor_conv_transpose2d(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv_transpose2d(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                                 unsigned long inC, unsigned long inH, unsigned long inW,
                                 unsigned long kH, unsigned long kW,
                                 unsigned long stride, unsigned long padding);
@@ -155,7 +155,7 @@ unsigned long pool_out_side(unsigned long dim, unsigned long kernel, unsigned lo
 // statistics are used and runMean / runVar ([channels], no gradient) move
 // toward them by 'momentum' (PyTorch: 0.1, with the unbiased variance);
 // otherwise the running statistics are used. eps is added to the variance.
-&FloatTensor tensor_batch_norm(const &FloatTensor x, const &FloatTensor gamma, const &FloatTensor beta,
+&FloatTensor tensor_batch_norm(&FloatTensor x, &FloatTensor gamma, &FloatTensor beta,
                           &FloatTensor runMean, &FloatTensor runVar,
                           unsigned long channels, unsigned long plane,
                           int training, float momentum, float eps);
@@ -164,7 +164,7 @@ unsigned long pool_out_side(unsigned long dim, unsigned long kernel, unsigned lo
 // gamma / beta per channel. Batch-independent, the same in training and
 // inference. groups 1 is layer norm over (C, H, W); groups == channels is
 // instance norm.
-&FloatTensor tensor_group_norm(const &FloatTensor x, const &FloatTensor gamma, const &FloatTensor beta,
+&FloatTensor tensor_group_norm(&FloatTensor x, &FloatTensor gamma, &FloatTensor beta,
                           unsigned long channels, unsigned long plane, unsigned long groups, float eps);
 // Spectral normalization (Miyato et al. 2018): weight / sigma, sigma its
 // largest singular value (the weight seen as a matrix [rows, size/rows]),
@@ -175,8 +175,8 @@ unsigned long pool_out_side(unsigned long dim, unsigned long kernel, unsigned lo
 // Inverted dropout: in training each value is zeroed with probability p
 // and the rest scaled by 1 / (1 - p); in inference x passes unchanged.
 // Tensor::dropout2d drops whole channel planes (spatial dropout).
-&FloatTensor FloatTensor::dropout(float p, int training, &Rng rng) const;
-&FloatTensor FloatTensor::dropout2d(unsigned long channels, unsigned long plane, float p, int training, &Rng rng) const;
+&FloatTensor FloatTensor::dropout(float p, int training, &Rng rng);
+&FloatTensor FloatTensor::dropout2d(unsigned long channels, unsigned long plane, float p, int training, &Rng rng);
 
 // ── Conditioning ─────────────────────────────────────────────────────────────
 // One constant plane per class, 1 in the plane of each row's label (m
@@ -320,7 +320,7 @@ struct ConvNet {
     unsigned long fold_batchnorm();
     unsigned long in_dim() const;             // inC*inH*inW
     unsigned long out_dim() const;            // outC*outH*outW
-    &FloatTensor forward(const &FloatTensor x) const;   // [batch, in_dim] -> [batch, out_dim]
+    &FloatTensor forward(&FloatTensor x) const;   // [batch, in_dim] -> [batch, out_dim]
     // Same layers, a copy of the parameters and buffers (e.g. a GAN's averaged
     // generator).
     struct ConvNet clone() const;
