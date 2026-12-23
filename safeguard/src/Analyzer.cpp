@@ -1,20 +1,12 @@
 #include "Analyzer.h"
-#include "Builder.h"   // for runCmd (static method)
+#include "Builder.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
 #include <algorithm>
 #include <cstdlib>
-
-// popen/pclose are POSIX; MSVC's CRT exposes the identical functions under
-// an underscore-prefixed name (a non-standard-extension naming convention,
-// not a behavior difference) — this is the only source of platform
-// divergence in this file.
-#ifdef _WIN32
-#define popen  _popen
-#define pclose _pclose
-#endif
+#include <regex>
 
 namespace fs = std::filesystem;
 
@@ -28,38 +20,6 @@ Analyzer::Analyzer(std::string projectRoot, Manifest manifest, bool verbose)
 
 // ── discovery (mirrors Builder) ───────────────────────────────────────────────
 
-std::string Analyzer::findSafec() const {
-    const char* home = std::getenv("SAFEC_HOME");
-    if (home) {
-        // 1. $SAFEC_HOME/bin/safec[.exe] — the installed layout install.sh/
-        //    install.ps1 produce (SAFEC_HOME = install prefix, e.g. ~/safec).
-#ifdef _WIN32
-        fs::path installed = fs::path(home) / "bin" / "safec.exe";
-#else
-        fs::path installed = fs::path(home) / "bin" / "safec";
-#endif
-        if (fs::exists(installed)) return installed.string();
-        // 2. $SAFEC_HOME/compiler/build/safec[.exe] — a from-source checkout
-        //    built directly via CMake (SAFEC_HOME = SafeC repo root).
-#ifdef _WIN32
-        fs::path c = fs::path(home) / "compiler" / "build" / "safec.exe";
-#else
-        fs::path c = fs::path(home) / "compiler" / "build" / "safec";
-#endif
-        if (fs::exists(c)) return c.string();
-    }
-    return "safec";
-}
-
-std::string Analyzer::findStdDir() const {
-    const char* home = std::getenv("SAFEC_HOME");
-    if (home) {
-        fs::path d = fs::path(home) / "std";
-        if (fs::exists(d)) return d.string();
-    }
-    return "";
-}
-
 std::vector<std::string> Analyzer::collectSources(const std::string& srcDir) const {
     std::vector<std::string> srcs;
     if (!fs::exists(srcDir)) return srcs;
@@ -68,26 +28,6 @@ std::vector<std::string> Analyzer::collectSources(const std::string& srcDir) con
             srcs.push_back(e.path().string());
     std::sort(srcs.begin(), srcs.end());
     return srcs;
-}
-
-// ── AST dump ──────────────────────────────────────────────────────────────────
-
-std::string Analyzer::runDumpAst(const std::string& safecBin,
-                                   const std::string& srcPath,
-                                   const std::vector<std::string>& includeDirs) const {
-    // Build command: safec <src> --dump-ast -o /dev/null 2>&1
-    std::string cmd = safecBin;
-    for (auto& inc : includeDirs)
-        cmd += " -I \"" + inc + "\"";
-    cmd += " \"" + srcPath + "\" --dump-ast 2>&1";
-
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) return "";
-    std::string out;
-    char buf[256];
-    while (fgets(buf, sizeof(buf), pipe)) out += buf;
-    pclose(pipe);
-    return out;
 }
 
 // ── Lint pass: count unsafe{} blocks and warn if > 3 per file ─────────────────
@@ -296,29 +236,44 @@ std::vector<AnalyzerDiag> Analyzer::lintDuplicateInclude(const std::string& src)
     return diags;
 }
 
-std::vector<AnalyzerDiag> Analyzer::lintUnusedVars(const std::string& /*src*/,
-                                                      const std::string& ast) const {
-    // Parse AST text for "unused" warnings emitted by safec --dump-ast.
+// ── Lint pass: what the compiler sees ─────────────────────────────────────────
+
+std::vector<AnalyzerDiag> Analyzer::lintCompiler(const std::string& srcPath) const {
     std::vector<AnalyzerDiag> diags;
-    std::istringstream ss(ast);
+    int rc = 0;
+    std::istringstream ss(Builder(root_, manifest_, {}).lintOutput(srcPath, rc));
     std::string line;
-    while (std::getline(ss, line)) {
-        if (line.find("warning") != std::string::npos &&
-            line.find("unused")  != std::string::npos) {
-            AnalyzerDiag d;
-            d.level   = "warning";
-            d.code    = "SA003";
-            d.message = line;
-            diags.push_back(d);
-        }
+    static const std::regex kWarn("^(.*):([0-9]+):[0-9]+: warning: (.*)$");
+    while (rc == 0 && std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::smatch m;
+        // Warnings in this file only, not in a header it includes.
+        if (!std::regex_match(line, m, kWarn)) continue;
+        std::error_code ec;
+        if (!fs::equivalent(m[1].str(), srcPath, ec)) continue;
+        AnalyzerDiag d;
+        d.message = m[3].str();
+        if (d.message.rfind("unused variable", 0) == 0) d.code = "SA003";
+        else if (d.message == "this statement is never reached") d.code = "SA008";
+        else continue;   // 'safeguard check' shows the compiler's own warnings
+        d.line  = std::atoi(m[2].str().c_str());
+        d.level = "warning";
+        diags.push_back(d);
+    }
+    if (rc != 0) {
+        AnalyzerDiag d;
+        d.level   = "warning";
+        d.code    = "SA009";
+        d.message = "does not compile (see 'safeguard check'); unused variables and "
+                    "unreachable code were not checked";
+        diags.push_back(d);
     }
     return diags;
 }
 
 // ── Per-file analysis ─────────────────────────────────────────────────────────
 
-AnalysisResult Analyzer::analyzeFile(const std::string& srcPath,
-                                      const std::vector<std::string>& includeDirs) const {
+AnalysisResult Analyzer::analyzeFile(const std::string& srcPath) const {
     AnalysisResult result;
     result.file = srcPath;
 
@@ -336,13 +291,10 @@ AnalysisResult Analyzer::analyzeFile(const std::string& srcPath,
     std::string src((std::istreambuf_iterator<char>(f)),
                      std::istreambuf_iterator<char>());
 
-    // Run AST dump.
-    std::string ast = runDumpAst(findSafec(), srcPath, includeDirs);
-
     // Lint passes.
     auto unsafe_diags    = lintUnsafeBlocks(src);
     auto null_diags      = lintNullChecks(src);
-    auto unused_diags    = lintUnusedVars(src, ast);
+    auto compiler_diags    = lintCompiler(srcPath);
     auto empty_unsafe     = lintEmptyUnsafe(src);
     auto todo_diags       = lintTodoMarkers(src);
     auto assign_diags     = lintSuspiciousAssign(src);
@@ -350,7 +302,7 @@ AnalysisResult Analyzer::analyzeFile(const std::string& srcPath,
 
     for (auto& d : unsafe_diags)     { d.file = srcPath; result.diags.push_back(d); }
     for (auto& d : null_diags)       { d.file = srcPath; result.diags.push_back(d); }
-    for (auto& d : unused_diags)     { d.file = srcPath; result.diags.push_back(d); }
+    for (auto& d : compiler_diags)     { d.file = srcPath; result.diags.push_back(d); }
     for (auto& d : empty_unsafe)     { d.file = srcPath; result.diags.push_back(d); }
     for (auto& d : todo_diags)       { d.file = srcPath; result.diags.push_back(d); }
     for (auto& d : assign_diags)     { d.file = srcPath; result.diags.push_back(d); }
@@ -362,17 +314,13 @@ AnalysisResult Analyzer::analyzeFile(const std::string& srcPath,
 // ── Full project analysis ─────────────────────────────────────────────────────
 
 bool Analyzer::analyze() {
-    std::string stdDir = findStdDir();
-    std::vector<std::string> incs;
-    if (!stdDir.empty()) incs.push_back(fs::path(stdDir).parent_path().string());   // <std/...> only
-
     fs::path srcDir = fs::path(root_) / "src";
     auto srcs = collectSources(srcDir.string());
 
     std::vector<AnalysisResult> results;
     for (auto& src : srcs) {
         if (verbose_) std::cout << "safeguard: analyzing " << src << "\n";
-        results.push_back(analyzeFile(src, incs));
+        results.push_back(analyzeFile(src));
     }
 
     printResults(results);

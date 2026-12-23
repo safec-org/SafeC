@@ -225,6 +225,31 @@ else
     cat /tmp/sg_lint.txt
 fi
 
+# lint reports what the compiler sees; mistyped manifest keys, tables and
+# commands are errors that name the likely one; a failed 'run' exits 1.
+LINTW="$(mktemp -d)"
+mkdir -p "$LINTW/src"
+printf '[package]\nname = "lintw"\n' > "$LINTW/Package.toml"
+printf 'int main() {\n    int never = 1;\n    return 0;\n    int late = 2;\n}\n' > "$LINTW/src/main.sc"
+LINT_OK=1
+sg_in "$LINTW" /tmp/sg_lintw.txt lint || LINT_OK=0
+grep -q "main.sc:2: warning \[SA003\] unused variable 'never'" /tmp/sg_lintw.txt || LINT_OK=0
+grep -q "main.sc:4: warning \[SA008\]" /tmp/sg_lintw.txt || LINT_OK=0
+sg_in "$LINTW" /tmp/sg_cmd.txt biuld && LINT_OK=0
+grep -q "did you mean 'build'" /tmp/sg_cmd.txt || LINT_OK=0
+echo 'int main() { return nope; }' > "$LINTW/src/main.sc"
+sg_in "$LINTW" /tmp/sg_run.txt run; [[ $? -eq 1 ]] || LINT_OK=0
+printf '[package]\nname = "lintw"\n[build]\nlibz = ["m"]\n' > "$LINTW/Package.toml"
+sg_in "$LINTW" /tmp/sg_key.txt check && LINT_OK=0
+grep -q "unknown key 'libz' in \[build\]; did you mean 'libs'" /tmp/sg_key.txt || LINT_OK=0
+if [[ $LINT_OK -eq 1 ]]; then
+    pass "lint finds unused and unreachable code; mistyped keys and commands are errors"
+else
+    fail "lint findings / mistyped keys and commands"
+    cat /tmp/sg_lintw.txt /tmp/sg_cmd.txt /tmp/sg_run.txt /tmp/sg_key.txt 2>/dev/null
+fi
+rm -rf "$LINTW"
+
 if "$SAFEGUARD_BIN" format --check >/tmp/sg_fmt.txt 2>&1; then
     pass "safeguard format --check (freshly scaffolded project is already clean)"
 else

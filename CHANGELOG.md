@@ -35,6 +35,13 @@ release tags.
   width or more, a constant array index out of range (`a[1 + 2]`), a
   negative array size, an integer literal too large for any type, duplicate
   struct fields and braces initializing a union are errors too.
+- A cast between a struct, tuple or optional and anything else, comparing
+  such values (or arrays and slices) directly, and comparing an integer
+  with a floating-point number (`d > 0`; write `d > 0.0`) are errors. They
+  failed LLVM's verifier before.
+- `safeguard` rejects a `Package.toml` with a key or table it doesn't know,
+  naming the likely one (`unknown key 'libz' in [build]; did you mean
+  'libs'?`); they were ignored.
 - `int* a, b;` declares `b` as an `int`, as in C (it was an `int*`).
 
 ### Added
@@ -49,6 +56,12 @@ release tags.
   arrays of function pointers (`int (*ops[2])(int)`); `T* p = 0`, and
   `p = &x` without a cast inside `unsafe`; `.5`, hex floats and octal
   escapes (`"\033[0m"` was a NUL followed by `33[0m`).
+- `safec --lint` and `safeguard lint`: unused variables (SA003) and
+  statements that are never reached (SA008).
+- A floating-point condition (`if (d)`), as in C.
+- The install scripts check the download against the release's SHA256SUMS,
+  and install the newest stable release once there is one.
+- Release builds for Linux arm64 and Intel Macs.
 - A warning for an integer with a leading 0 whose value differs from C's
   (`017` is 17 in SafeC; octal is `0o17`).
 
@@ -66,6 +79,10 @@ release tags.
   block, is no longer reported as escaping.
 - Statements after a `break` in a `case`, with a label among them, generated
   invalid code.
+- `Box<Nope>` with an unknown type is reported where it is written.
+- `0of` crashed the compiler; a literal with no digits is an error.
+- `safeguard run` exits with 1, not 255, when the build fails, and an
+  unknown command suggests the likely one instead of printing all the help.
 - `t.1.0` parses as two tuple accesses.
 - `GuiTypeface::load_memory()` with an empty buffer kept a pointer to its
   own stack; `LFQueue::drop()` read its slice after freeing it.

@@ -456,7 +456,11 @@ void Sema::popScope() {
 
 Symbol *Sema::lookup(const std::string &name) {
     for (int i = (int)scopes_.size() - 1; i >= 0; --i) {
-        if (auto *s = scopes_[i].lookup(name)) return s;
+        if (auto *s = scopes_[i].lookup(name)) {
+            if (lint_ && s->varDecl)
+                if (auto it = lintDecls_.find(s->varDecl); it != lintDecls_.end()) it->second->used = true;
+            return s;
+        }
     }
     return nullptr;
 }
@@ -691,7 +695,13 @@ std::string Sema::whyNotAnObject(const TypePtr &t) const {
     case TypeKind::Struct: {
         auto &st = static_cast<StructType &>(*t);
         if (st.isDefined) return "";
-        if (!st.typeArgs.empty()) return "";   // still symbolic: a template's business
+        if (!st.typeArgs.empty()) {
+            // Left symbolic by resolveType: an argument is no type at all
+            // (templates themselves aren't checked, only their instances).
+            for (auto &a : st.typeArgs)
+                if (auto w = whyNotAnObject(a); w.rfind("has unknown", 0) == 0) return w;
+            return "";
+        }
         auto it = typeRegistry_.find(st.name);
         if (it == typeRegistry_.end()) {
             if (genericStructTemplates_.count(st.name))
@@ -771,6 +781,7 @@ struct EndFlow {
     std::function<std::optional<int64_t>(const Expr &)> constInt;
     std::function<bool(const Expr &)> neverReturns;
     bool sawAsm = false;
+    std::function<void(const Stmt &)> unreachable;   // the first of a run of them
 
     static bool hasLabel(const Stmt &s) {
         bool found = false;
@@ -798,8 +809,10 @@ struct EndFlow {
         }
     }
     template <typename V> bool list(const V &body, bool reach) {
+        bool told = false;
         for (auto &c : body)
-            if (c && (reach || hasLabel(*c))) reach = falls(*c);
+            if (c && (reach || hasLabel(*c))) { reach = falls(*c); told = false; }
+            else if (c && !told && unreachable && c->kind != StmtKind::Break) { unreachable(*c); told = true; }
         return reach;
     }
     bool alwaysTrue(const Expr *e) const {
@@ -889,8 +902,9 @@ struct EndFlow {
 } // namespace
 
 void Sema::checkMissingReturn(FunctionDecl &fn) {
-    if (!fn.body || !fn.returnType || fn.returnType->isVoid() || fn.returnType->isError()) return;
-    if (fn.name == "main" || fn.isNaked || fn.isNoReturn) return;
+    if (!fn.body || !fn.returnType || fn.returnType->isError()) return;
+    bool mustReturn = !fn.returnType->isVoid() && fn.name != "main" && !fn.isNaked && !fn.isNoReturn;
+    if (!mustReturn && !lint_) return;
     EndFlow flow;
     flow.constInt = [&](const Expr &e) { return tryConstInt(e); };
     flow.neverReturns = [&](const Expr &e) {
@@ -899,10 +913,20 @@ void Sema::checkMissingReturn(FunctionDecl &fn) {
         return c.callee && c.callee->kind == ExprKind::Ident &&
                calleeNeverReturns(static_cast<const IdentExpr &>(*c.callee).resolvedFn);
     };
+    if (lint_)
+        flow.unreachable = [&](const Stmt &s) {
+            if (lintUnreachable_.insert({s.loc.file ? s.loc.file : "", s.loc.line, s.loc.col}).second)
+                diag_.warn(s.loc, "this statement is never reached");
+        };
     // Inline asm may return by itself.
-    if (flow.falls(*fn.body) && !flow.sawAsm)
+    if (flow.falls(*fn.body) && mustReturn && !flow.sawAsm)
         diag_.error(fn.body->endLoc.line ? fn.body->endLoc : fn.loc,
                     "'" + fn.name + "' can end without returning a '" + fn.returnType->str() + "'");
+}
+
+void Sema::reportUnusedLocals() {
+    for (auto &[key, l] : lintLocals_)
+        if (!l.used) diag_.warn(l.loc, "unused variable '" + l.name + "'");
 }
 
 // ── Pass 1: Collect top-level declarations ─────────────────────────────────────
@@ -2491,23 +2515,32 @@ void Sema::checkCompound(CompoundStmt &cs, FunctionDecl &fn) {
     popScope();
 }
 
-void Sema::checkIf(IfStmt &s, FunctionDecl &fn) {
-    TypePtr condTy = checkExpr(*s.cond);
-    if (!condTy->isError() && !condTy->isInteger() && !condTy->isBool() &&
-        condTy->kind != TypeKind::Pointer && condTy->kind != TypeKind::Reference) {
-        diag_.error(s.cond->loc, "condition must be boolean or numeric");
+// A value with parts: not a number, a pointer or a condition by itself.
+static bool isAggregateValue(TypePtr t) {
+    while (t && t->kind == TypeKind::Newtype) t = static_cast<NewtypeType &>(*t).base;
+    if (!t) return false;
+    switch (t->kind) {
+    case TypeKind::Struct: case TypeKind::Tuple: case TypeKind::Slice: case TypeKind::Optional: return true;
+    default: return false;
     }
+}
+
+// Numbers and addresses decide a condition: zero and null are false.
+void Sema::checkCondition(const Expr &e, const TypePtr &t) {
+    if (!t || t->isError()) return;
+    if (t->isVoid() || t->kind == TypeKind::Array || t->kind == TypeKind::Vector || isAggregateValue(t))
+        diag_.error(e.loc, "condition must be boolean or numeric, not '" + t->str() + "'");
+}
+
+void Sema::checkIf(IfStmt &s, FunctionDecl &fn) {
+    checkCondition(*s.cond, checkExpr(*s.cond));
 
     checkStmt(*s.then, fn);
     if (s.else_) checkStmt(*s.else_, fn);
 }
 
 void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
-    TypePtr condTy = checkExpr(*s.cond);
-    if (!condTy->isError() && !condTy->isInteger() && !condTy->isBool() &&
-        condTy->kind != TypeKind::Pointer) {
-        diag_.error(s.cond->loc, "while condition must be boolean or numeric");
-    }
+    checkCondition(*s.cond, checkExpr(*s.cond));
 
     ++loopDepth_;
     checkStmt(*s.body, fn);
@@ -2517,7 +2550,7 @@ void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
 void Sema::checkFor(ForStmt &s, FunctionDecl &fn) {
     pushScope();
     if (s.init) checkStmt(*s.init, fn);
-    if (s.cond) checkExpr(*s.cond);
+    if (s.cond) checkCondition(*s.cond, checkExpr(*s.cond));
     if (s.incr) checkExpr(*s.incr);
 
     ++loopDepth_;
@@ -2691,6 +2724,13 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
     vd->initialized = (s.init != nullptr) || isAggregate;
     vd->scopeDepth  = scopeDepth_;
     s.decl = vd;
+    // A value with a destructor is often declared for its scope alone.
+    if (lint_ && s.name[0] != '_' && !isMustDrop(s.resolvedType)) {
+        auto &l = lintLocals_[{s.loc.file ? s.loc.file : "", s.loc.line, s.loc.col, s.name}];
+        l.name = s.name;
+        l.loc = s.loc;
+        lintDecls_[vd] = &l;
+    }
 
     Symbol sym;
     sym.kind        = SymKind::Variable;
@@ -3119,6 +3159,7 @@ TypePtr Sema::checkUnary(UnaryExpr &e) {
             diag_.error(e.loc, "unary '-' requires numeric type");
         return operandTy;
     case UnaryOp::Not:
+        checkCondition(*e.operand, operandTy);
         return makeBool();
     case UnaryOp::BitNot:
         if (!operandTy->isInteger())
@@ -3501,15 +3542,37 @@ TypePtr Sema::checkBinary(BinaryExpr &e) {
     case BinaryOp::Eq: case BinaryOp::NEq:
     case BinaryOp::Lt: case BinaryOp::Gt:
     case BinaryOp::LEq: case BinaryOp::GEq:
+        checkComparable(e, lhsTy, rhsTy);
         return makeBool();
     // Logical → bool
     case BinaryOp::LogAnd: case BinaryOp::LogOr:
+        checkCondition(*e.left, lhsTy);
+        checkCondition(*e.right, rhsTy);
         return makeBool();
     case BinaryOp::Comma:
         return rhsTy;
     default:
         return lhsTy;
     }
+}
+
+// Operands of a built-in comparison: two numbers of the same kind (integers
+// of any width, or floating-point), or two addresses.
+void Sema::checkComparable(BinaryExpr &e, const TypePtr &a, const TypePtr &b) {
+    for (auto *t : {&a, &b}) {
+        if (isAggregateValue(*t) || (*t)->kind == TypeKind::Array) {
+            const char *how = "compare its parts";
+            if ((*t)->kind == TypeKind::Struct) how = "compare its fields, or define the operator";
+            else if ((*t)->kind == TypeKind::Optional) how = "take its value with 'match' first";
+            else if ((*t)->kind == TypeKind::Array || (*t)->kind == TypeKind::Slice) how = "compare its elements";
+            diag_.error(e.loc, "'" + (*t)->str() + "' values can't be compared directly; " + how);
+            return;
+        }
+    }
+    if ((a->isFloat() && !b->isFloat() && b->kind != TypeKind::Vector) ||
+        (b->isFloat() && !a->isFloat() && a->kind != TypeKind::Vector))
+        diag_.error(e.loc, "implicit type conversion not allowed in SafeC: '" + a->str() + "' and '" +
+                    b->str() + "' differ");
 }
 
 TypePtr Sema::checkNew(NewExpr &e) {
@@ -3917,7 +3980,7 @@ TypePtr Sema::checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy) {
 }
 
 TypePtr Sema::checkTernary(TernaryExpr &e) {
-    checkExpr(*e.cond);
+    checkCondition(*e.cond, checkExpr(*e.cond));
     TypePtr thenTy = checkExpr(*e.then);
     TypePtr elseTy = checkExpr(*e.else_);
     if (!typeEqual(thenTy, elseTy)) {
@@ -5068,6 +5131,22 @@ TypePtr Sema::checkCast(CastExpr &e) {
             "cannot cast slice '" + srcTy->str() + "' to '" + e.targetType->str() +
             "': use its '.ptr' (and '.len'), or slice it");
         return e.targetType;
+    }
+
+    // Nor do a struct, tuple or optional convert to or from anything else.
+    if (srcTy && !srcTy->isError() && e.targetType && !e.targetType->isError() &&
+        !typeMentionsGeneric(srcTy) && !typeMentionsGeneric(e.targetType)) {
+        auto strip = [](TypePtr t) {
+            while (t && t->kind == TypeKind::Newtype) t = static_cast<NewtypeType &>(*t).base;
+            return t;
+        };
+        TypePtr from = strip(srcTy), to = strip(e.targetType);
+        bool arrayToScalar = from->kind == TypeKind::Array && to->isArithmetic();
+        if ((isAggregateValue(from) || isAggregateValue(to) || arrayToScalar) && !to->isVoid() &&
+            !typeEqual(from, to) && from->kind != TypeKind::Slice && to->kind != TypeKind::Slice) {
+            diag_.error(e.loc, "cannot cast '" + srcTy->str() + "' to '" + e.targetType->str() + "'");
+            return e.targetType;
+        }
     }
 
     // A cast can't drop nullability: '(&T)q' on a '?&T' would skip the null

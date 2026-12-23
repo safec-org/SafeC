@@ -80,6 +80,10 @@ static llvm::cl::opt<bool>
     DumpAST("dump-ast", llvm::cl::desc("Dump AST only, skip codegen"));
 
 static llvm::cl::opt<bool>
+    Lint("lint", llvm::cl::desc("Check the source, warn about unused variables and "
+                                "unreachable statements, and stop before codegen"));
+
+static llvm::cl::opt<bool>
     DumpPP("dump-pp", llvm::cl::desc("Dump preprocessed source and exit"));
 
 // --emit-doc-json: parse every input (no Sema/codegen) and write their
@@ -826,7 +830,7 @@ static int compileOneFile(const std::string &inputPath, const std::string &outpu
     // to replay a cached module as IR text or bitcode, not run it through
     // the link driver, so honoring a hit here would silently skip linking
     // and leave outputPath as raw bitcode instead of a real binary/library.
-    if (!NoIncremental && !DumpAST && !EmitBin && !EmitDocJson) {
+    if (!NoIncremental && !DumpAST && !Lint && !EmitBin && !EmitDocJson) {
         uint64_t hash = fnv1a64(ppSrc + "|" + compilerIdentity(argv0) + "|" + cacheKeyFlags());
         char hexBuf[17];
         snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)hash);
@@ -935,7 +939,9 @@ static int compileOneFile(const std::string &inputPath, const std::string &outpu
                 ? llvm::sys::getDefaultTargetTriple() : TargetTriple.getValue());
             sema.setPointerBits(t.isArch16Bit() ? 16u : t.isArch32Bit() ? 32u : 64u);
         }
+        sema.setLint(Lint);
         bool ok = sema.run();
+        if (ok && Lint) sema.reportUnusedLocals();
         if (!ok || diag.hasErrors()) {
             fprintf(stderr, "Semantic analysis failed with %d error(s)\n",
                     diag.errorCount());
@@ -956,6 +962,8 @@ static int compileOneFile(const std::string &inputPath, const std::string &outpu
         }
         if (Verbose) fprintf(stderr, "[safec] Const-eval pass passed\n");
     }
+
+    if (Lint) return 0;
 
     // ── 8. Code generation ────────────────────────────────────────────────────
     // A fresh LLVMContext per call — LLVMContext is explicitly not safe to

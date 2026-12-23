@@ -48,7 +48,7 @@ const &char util_vstr(const &Value obj, const &char key, const &char fallback) {
     return fallback;
 }
 
-&Value util_vget(const &Value obj, const &char key, const &Value fallback) {
+const &Value util_vget(const &Value obj, const &char key, const &Value fallback) {
     if (obj.kind_of() == VAL_OBJECT) {
         ?&Value v = obj.object_get(key);
         match (v) {

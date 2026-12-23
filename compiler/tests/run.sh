@@ -11,7 +11,8 @@
 #                           root ('-I %root' for '#include <std/...>')
 #   // EXPECT-WARNING: <text> the compile must report exactly these warnings
 #   // MAX-SECONDS: <n>     the -O2 --emit-llvm compile must take at most n
-#                           seconds (a compile-time regression test)
+#                           seconds (a compile-time regression test), times
+#                           $MAX_SECONDS_SCALE for a slow (sanitizer) build
 #
 #   SAFEC_BIN=path/to/safec compiler/tests/run.sh
 set -uo pipefail
@@ -74,7 +75,8 @@ while IFS= read -r -d '' t; do
     maxs="$(sed -n 's|^// MAX-SECONDS: *||p' "$t" | head -1)"
     # (python for the clock: BSD date has no %N)
     now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
-    [[ -n "$maxs" ]] && t0=$(now_ms)
+    [[ -n "$maxs" ]] && maxs=$((maxs * ${MAX_SECONDS_SCALE:-1})) && t0=$(now_ms)
+    : >"$ll"   # stays empty for a test whose flags emit nothing (--lint)
     "$SAFEC_BIN" "$t" -O2 --emit-llvm ${args[@]+"${args[@]}"} -o "$ll" >"$OUT/err.txt" 2>&1
     crc=$?
     [[ -n "$maxs" ]] && ms=$(( $(now_ms) - t0 ))

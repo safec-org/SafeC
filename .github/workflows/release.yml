@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
@@ -85,14 +85,20 @@ jobs:
           fi
           wc -l notes/release-notes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-notes
           path: notes/release-notes.md
 
-  # ── macOS (Apple Silicon) ────────────────────────────────────────────────
+  # ── macOS (Apple Silicon and Intel) ────────────────────────────────────────────────
   macos:
-    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64,  runner: macos-15 }
+          - { arch: x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     env:
       # Everything compiled and linked here -- LLVM, safec, safeguard,
@@ -101,12 +107,12 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
@@ -120,10 +126,10 @@ jobs:
         run: brew install llvm lld ninja
 
       - name: Cache LLVM libraries (macOS 11.0)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: llvm-install
-          key: llvm-${{ env.LLVM_PKG_VERSION }}-macos-arm64-11.0-${{ hashFiles('SafeC/.github/scripts/build-llvm.sh') }}
+          key: llvm-${{ env.LLVM_PKG_VERSION }}-macos-${{ matrix.arch }}-11.0-${{ hashFiles('SafeC/.github/scripts/build-llvm.sh') }}
 
       - name: Build LLVM libraries (macOS 11.0)
         run: bash SafeC/.github/scripts/build-llvm.sh "$LLVM_PKG_VERSION" "$GITHUB_WORKSPACE/llvm-install"
@@ -188,39 +194,46 @@ jobs:
         # Also bin/safec-doc and share/safec/doctool ('safeguard doc').
         run: |
           set -euo pipefail
-          OUT="safec-macos-arm64"
+          OUT="safec-macos-${{ matrix.arch }}"
           bash SafeC/.github/scripts/package.sh "$OUT" SafeC/compiler/build/safec \
             SafeC/safeguard/build/safeguard sc-language-server/build/sc-lsp
           python3 SafeC/.github/scripts/check-macos-min.py --max "$MACOSX_DEPLOYMENT_TARGET" "$OUT"/lib/*/std/*.a
           tar czf "${OUT}.tar.gz" "$OUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: safec-macos-arm64
-          path: safec-macos-arm64.tar.gz
+          name: safec-macos-${{ matrix.arch }}
+          path: safec-macos-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
-  # ── Linux (x86_64) ────────────────────────────────────────────────────────
+  # ── Linux (x86_64 and arm64) ────────────────────────────────────────────────────────
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 'machine' is manylinux's name for the architecture.
+          - { arch: x86_64, machine: x86_64,  runner: ubuntu-latest }
+          - { arch: arm64,  machine: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
 
       - name: Cache LLVM libraries (manylinux2014)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: llvm-install
-          key: llvm-${{ env.LLVM_PKG_VERSION }}-manylinux2014-x86_64-${{ hashFiles('SafeC/.github/scripts/build-llvm.sh') }}
+          key: llvm-${{ env.LLVM_PKG_VERSION }}-manylinux2014-${{ matrix.machine }}-${{ hashFiles('SafeC/.github/scripts/build-llvm.sh') }}
 
       - name: Build safec, safeguard and sc-lsp for glibc 2.17+ (manylinux2014 container)
         # CentOS 7's glibc 2.17 is what the binaries link against, so they
@@ -230,7 +243,7 @@ jobs:
         # build-linux-release.sh.
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$GITHUB_WORKSPACE:/w" -w /w quay.io/pypa/manylinux2014_x86_64 \
+            -v "$GITHUB_WORKSPACE:/w" -w /w quay.io/pypa/manylinux2014_${{ matrix.machine }} \
             bash /w/SafeC/.github/scripts/build-linux-release.sh /w "$LLVM_PKG_VERSION"
 
       - name: Check the binaries run on glibc 2.25
@@ -269,17 +282,17 @@ jobs:
         # --objects looks them up in this runner's glibc).
         run: |
           set -euo pipefail
-          OUT="safec-linux-x86_64"
+          OUT="safec-linux-${{ matrix.arch }}"
           bash SafeC/.github/scripts/package.sh "$OUT" SafeC/compiler/build/safec \
             SafeC/safeguard/build/safeguard sc-language-server/build/sc-lsp
           NM="llvm-nm-${{ env.LLVM_VERSION }}" python3 SafeC/.github/scripts/check-glibc.py --max 2.25 \
             --objects "$OUT"/lib/*/std/*.a
           tar czf "${OUT}.tar.gz" "$OUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: safec-linux-x86_64
-          path: safec-linux-x86_64.tar.gz
+          name: safec-linux-${{ matrix.arch }}
+          path: safec-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   # ── Windows (x86_64) ──────────────────────────────────────────────────────
@@ -298,18 +311,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
 
       - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
       - name: Install LLVM (official prebuilt SDK archive)
         # See the matching, more detailed comment in ci.yml. Short version:
@@ -408,7 +421,7 @@ jobs:
             SafeC/safeguard/build/safeguard.exe sc-language-server/build/sc-lsp.exe
           7z a "${OUT}.zip" "$OUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: safec-windows-x86_64
           path: safec-windows-x86_64.zip
@@ -427,17 +440,25 @@ jobs:
     permissions:
       contents: write   # required for softprops/action-gh-release to create the release
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
 
+      - name: Checksums
+        # install.sh and install.ps1 check their download against this file.
+        run: |
+          set -euo pipefail
+          mkdir assets
+          mv dist/safec-*/safec-*.tar.gz dist/safec-*/safec-*.zip assets/
+          ls assets
+          [[ "$(ls assets | wc -l)" -eq 5 ]] || { echo "::error::expected five archives"; exit 1; }
+          (cd assets && sha256sum -- safec-* > SHA256SUMS && cat SHA256SUMS)
+
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            dist/safec-macos-arm64/safec-macos-arm64.tar.gz
-            dist/safec-linux-x86_64/safec-linux-x86_64.tar.gz
-            dist/safec-windows-x86_64/safec-windows-x86_64.zip
+            assets/*
           # The version's CHANGELOG.md section (the version job), then
           # GitHub's list of merged pull requests.
           body_path: dist/release-notes/release-notes.md

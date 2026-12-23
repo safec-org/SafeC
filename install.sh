@@ -54,7 +54,8 @@ Options:
   --prefix=<path>   Install directory (default: ~/safec)
   --version=<tag>   Release tag to install, as listed on
                     https://github.com/safec-org/SafeC/releases (v<version>)
-                    (default: the newest release, including pre-releases)
+                    (default: the newest stable release, or the newest
+                    pre-release while there is no stable one)
   --std=<sections>  The prebuilt std sections to install, comma-separated:
                     core (std/*.sc), collections, gui, ml, crypto, tls, net, http,
                     dsp, audio, fs, sync, async, alloc, simd, ... (std's top-level
@@ -122,12 +123,6 @@ case "$arch" in
 esac
 
 ASSET="safec-${plat_os}-${plat_arch}.tar.gz"
-# Published assets today: safec-macos-arm64.tar.gz, safec-linux-x86_64.tar.gz.
-# A combination outside that set (e.g. macos-x86_64, linux-arm64) has no
-# published release binary yet — fail clearly instead of a confusing 404.
-if [[ "$ASSET" != "safec-macos-arm64.tar.gz" && "$ASSET" != "safec-linux-x86_64.tar.gz" ]]; then
-    die "No prebuilt release for ${plat_os}/${plat_arch} yet — see https://github.com/${REPO}/releases"
-fi
 info "Platform: ${BOLD}${plat_os}/${plat_arch}${RESET} → ${ASSET}"
 
 # The release binaries run on macOS 11 or newer, and on Linux with glibc
@@ -154,20 +149,21 @@ command -v tar  &>/dev/null || die "tar not found — required to extract the re
 
 # ── Resolve download URL ──────────────────────────────────────────────────────
 if [[ "$VERSION" == "latest" ]]; then
-    # GitHub's /releases/latest endpoint explicitly excludes prereleases —
-    # it 404s outright when every published release is a prerelease (e.g.
-    # this project's "1.0.0-beta"). /releases (the list endpoint) includes
-    # prereleases and returns them newest-first, so pull the newest match
-    # from that instead; the DOWNLOAD_URL pipeline below already takes the
-    # first match regardless of which endpoint this came from.
-    API_URL="https://api.github.com/repos/${REPO}/releases"
+    # /releases/latest is the newest stable release, and a 404 while every
+    # release is a pre-release; /releases lists those too, newest first (the
+    # DOWNLOAD_URL pipeline below takes the first match).
+    API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+    if ! curl -fsSL -o /dev/null "$API_URL" 2>/dev/null; then
+        API_URL="https://api.github.com/repos/${REPO}/releases"
+        info "No stable release yet; taking the newest pre-release"
+    fi
 else
     API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
 fi
 
 info "Resolving release (${VERSION})..."
-DOWNLOAD_URL="$(curl -fsSL "$API_URL" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" | sed -E 's/.*"(https:[^"]+)"/\1/' | head -1)"
-[[ -n "$DOWNLOAD_URL" ]] || die "Could not find asset '${ASSET}' in release '${VERSION}' — check https://github.com/${REPO}/releases"
+DOWNLOAD_URL="$(curl -fsSL "$API_URL" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" | sed -E 's/.*"(https:[^"]+)"/\1/' | head -1 || true)"
+[[ -n "$DOWNLOAD_URL" ]] || die "No '${ASSET}' in release '${VERSION}' (not every release has a build for every platform) — check https://github.com/${REPO}/releases"
 ok "Found: ${DOWNLOAD_URL}"
 
 # ── Download + extract ────────────────────────────────────────────────────────
@@ -178,6 +174,20 @@ info "Downloading..."
 curl -fsSL -o "${TMPDIR}/${ASSET}" "$DOWNLOAD_URL"
 ok "Downloaded $(du -h "${TMPDIR}/${ASSET}" | cut -f1)"
 
+# The release's SHA256SUMS lists every archive's checksum. Releases up to
+# v1.0.0-beta-7 have none.
+if curl -fsSL -o "${TMPDIR}/SHA256SUMS" "${DOWNLOAD_URL%/*}/SHA256SUMS" 2>/dev/null; then
+    want="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1 }' "${TMPDIR}/SHA256SUMS")"
+    if command -v sha256sum &>/dev/null; then got="$(sha256sum "${TMPDIR}/${ASSET}" | awk '{print $1}')"
+    elif command -v shasum &>/dev/null; then got="$(shasum -a 256 "${TMPDIR}/${ASSET}" | awk '{print $1}')"
+    else die "Neither sha256sum nor shasum found — required to check the download"; fi
+    [[ -n "$want" ]] || die "SHA256SUMS of this release doesn't list ${ASSET}"
+    [[ "$got" == "$want" ]] || die "Checksum mismatch for ${ASSET}: expected ${want}, got ${got}. Nothing was installed."
+    ok "Checksum verified"
+else
+    warn "This release has no SHA256SUMS; the download was not checked"
+fi
+
 tar xzf "${TMPDIR}/${ASSET}" -C "$TMPDIR"
 EXTRACTED_DIR="$(find "$TMPDIR" -maxdepth 1 -type d -name 'safec-*')"
 [[ -n "$EXTRACTED_DIR" ]] || die "Unexpected archive layout"
@@ -186,7 +196,7 @@ RELEASE_TAG="$(echo "$DOWNLOAD_URL" | sed -nE 's|.*/releases/download/([^/]+)/.*
 
 # The prebuilt std: lib/<triple>/std/<section>.a and .units, one pair per
 # section. The ones --std names (all by default) are installed.
-STD_SRC="$(find "${EXTRACTED_DIR}/lib" -mindepth 2 -maxdepth 2 -type d -name std 2>/dev/null | head -1)"
+STD_SRC="$(find "${EXTRACTED_DIR}/lib" -mindepth 2 -maxdepth 2 -type d -name std 2>/dev/null | head -1 || true)"
 SECTIONS=()
 if [[ -n "$STD_SRC" ]]; then
     AVAILABLE="$(cd "$STD_SRC" && ls -- *.units 2>/dev/null | sed 's/\.units$//' | tr '\n' ' ')"

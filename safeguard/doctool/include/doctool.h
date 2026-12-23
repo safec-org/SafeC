@@ -32,7 +32,7 @@ void util_push_esc(&String out, const &char s);
 void util_push_esc_n(&String out, const &String s, unsigned long from, unsigned long to);
 const &char util_vstr(const &Value obj, const &char key, const &char fallback);
 // obj[key], or 'fallback' when missing.
-&Value util_vget(const &Value obj, const &char key, const &Value fallback);
+const &Value util_vget(const &Value obj, const &char key, const &Value fallback);
 long long util_vint(const &Value obj, const &char key, long long fallback);
 int  util_vbool(const &Value obj, const &char key);
 // "../" repeated once per '/' in 'url' (a page path relative to the root).

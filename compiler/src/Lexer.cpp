@@ -272,6 +272,9 @@ Token Lexer::lexNumber() {
         }
     }
 
+    if ((isHex && digits.size() == 2) || ((isBinary || isOctal) && digits.empty()))
+        diag_.error(startLoc_, "'" + s + "' has no digits");
+
     Token tok;
     tok.loc        = startLoc_;
     tok.text       = s;
@@ -279,7 +282,7 @@ Token Lexer::lexNumber() {
     tok.isUnsigned = isUnsigned;
     if (isFloat) {
         tok.kind      = TK::FloatLit;
-        tok.floatVal  = std::stod(digits);
+        tok.floatVal  = std::strtod(digits.c_str(), nullptr);
         tok.isFloat32 = isF32;
     } else {
         tok.kind = TK::IntLit;

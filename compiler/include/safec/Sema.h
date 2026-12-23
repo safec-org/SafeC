@@ -3,6 +3,7 @@
 #include "safec/Clone.h"
 #include "safec/Diagnostic.h"
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 #include <map>
 #include <vector>
@@ -60,6 +61,9 @@ public:
     Sema(TranslationUnit &tu, DiagEngine &diag);
 
     void setFreestanding(bool v) { freestanding_ = v; }
+    // --lint: also warn about locals never used and statements never reached.
+    void setLint(bool v) { lint_ = v; }
+    void reportUnusedLocals();
     // Target pointer width in bits (the width of size_t at the C boundary).
     void setPointerBits(unsigned b) { pointerBits_ = b; }
     // Functions the program provides itself, defined in another translation
@@ -171,7 +175,16 @@ private:
     TypePtr checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy);
     std::string whyNotAnObject(const TypePtr &t) const;
     void checkStructLayouts();
+    void checkCondition(const Expr &e, const TypePtr &t);
+    void checkComparable(BinaryExpr &e, const TypePtr &a, const TypePtr &b);
     void checkMissingReturn(FunctionDecl &fn);
+    bool lint_ = false;
+    // Locals declared, by position: a generic function's body is checked once
+    // per instance, and one use in any of them is enough.
+    struct LintLocal { std::string name; SourceLocation loc; bool used = false; };
+    std::map<std::tuple<std::string, unsigned, unsigned, std::string>, LintLocal> lintLocals_;
+    std::unordered_map<const VarDecl *, LintLocal *> lintDecls_;
+    std::set<std::tuple<std::string, unsigned, unsigned>> lintUnreachable_;
     void checkConstOperand(BinaryOp op, const TypePtr &lhsTy, const Expr &rhs);
     std::unordered_map<std::string, StructDecl *> structDecls_;   // for field locations
     TypePtr resolveSizeofOperand(const TypePtr &ty);
