@@ -394,6 +394,8 @@ private:
     // "StructName::method" → the FunctionDecl synthesized from the struct
     // body's declaration, which an out-of-line definition must match.
     std::unordered_map<std::string, FunctionDecl*> methodBodyDecl_;
+    std::unordered_map<std::string, FunctionDecl*> fnDecls_;   // free functions; the definition once seen
+    int instanceDepth_ = 0;   // nested instantiateGenericStruct calls
     // Re-resolves the struct-body method declarations once every top-level
     // declaration is collected: a typedef or struct declared after the
     // struct that mentions it. Names still unresolved are unknown types.

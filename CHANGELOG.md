@@ -9,6 +9,9 @@ release tags.
 
 ### Breaking
 
+- **`static_assert` inside a function is evaluated.** It was ignored there,
+  also in generic instances: `Chan<T>` with a `T` over 8 bytes compiled and
+  overran its slots. A condition that isn't constant is an error.
 - **`const` is enforced through references, slices and methods.** `&x` of a
   const object is a `const &T`, a slice of one is a `[]const T`, a
   `const &T` no longer converts to `&T`, elements and fields of const
@@ -67,6 +70,30 @@ release tags.
 
 ### Fixed
 
+- **std/tls: a digits-and-dots host that isn't a full IPv4 address
+  (`https://127.1/`) skipped the certificate's name check** with the OpenSSL
+  backend: any certificate from a trusted CA was accepted. It is an error
+  now, as it was with SafeC's own backend.
+- **Operands of compound assignments are checked** as those of `a + b` are:
+  `p &= q`, `d %= d`, `opt += 1` and an overloaded struct's `s += t` failed in
+  LLVM. `d += n` with a floating-point `d` and an integer `n` works, and so
+  does `n + p` for a pointer `p`. `p * n`, `p + q` and `d % d` are errors.
+- A call of a generic function or method with too few or too many arguments,
+  or a generic method's argument of the wrong type, is an error; it failed in
+  LLVM.
+- **A function whose definition disagrees with its prototype** (`int f(int);`
+  then `long f(int a) {...}`) is an error. Its callers read the wrong type.
+- A generic struct that contains itself by value, or a call of a function
+  whose result type is unknown or incomplete, is a located error, not a
+  crash.
+- `if (c) int x = 1;` (also after `else`, a loop's head and `defer`) is an
+  error, as in C: `x` stayed visible after it, set or not.
+- `if const` works inside `match` arms, `defer` and labelled statements, and
+  a `consteval` call at run time is found there, in `unsafe` blocks and under
+  casts too.
+- Casts between floating-point numbers and pointers are errors.
+- `v[i] op= x` on a vector's lane added for every operator but `-=`, `*=` and
+  `/=`.
 - A union's payload counted an array, slice or optional as 8 bytes and
   ignored padding, so storing a larger variant wrote past the union.
   Payloads are now as large and as aligned as the largest variant.

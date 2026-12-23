@@ -2260,6 +2260,15 @@ std::unique_ptr<CompoundStmt> Parser::parseCompoundStmt() {
     return cs;
 }
 
+// The statement after 'if (...)', 'else', a loop's head or 'defer'. A
+// declaration there would be visible, and unset, after it.
+StmtPtr Parser::parseBody(const char *of) {
+    auto body = parseStmt();
+    if (body && (body->kind == StmtKind::VarDecl || body->kind == StmtKind::MultiVarDecl))
+        diag_.error(body->loc, std::string("a declaration can't be the whole body of ") + of + "; put it in '{ }'");
+    return body;
+}
+
 StmtPtr Parser::parseIfStmt() {
     auto loc = cur().loc;
     consume(); // 'if'
@@ -2280,9 +2289,9 @@ StmtPtr Parser::parseIfStmt() {
     expect(TK::LParen, "expected '(' after 'if'");
     auto cond = parseExpr();
     expect(TK::RParen, "expected ')' after if condition");
-    auto then = parseStmt();
+    auto then = parseBody("'if'");
     StmtPtr else_;
-    if (match(TK::KW_else)) else_ = parseStmt();
+    if (match(TK::KW_else)) else_ = parseBody("'else'");
     return std::make_unique<IfStmt>(std::move(cond), std::move(then),
                                     std::move(else_), loc);
 }
@@ -2293,14 +2302,14 @@ StmtPtr Parser::parseWhileStmt() {
     expect(TK::LParen);
     auto cond = parseExpr();
     expect(TK::RParen);
-    auto body = parseStmt();
+    auto body = parseBody("a loop");
     return std::make_unique<WhileStmt>(std::move(cond), std::move(body), false, loc);
 }
 
 StmtPtr Parser::parseDoWhileStmt() {
     auto loc = cur().loc;
     consume(); // 'do'
-    auto body = parseStmt();
+    auto body = parseBody("a loop");
     expect(TK::KW_while, "expected 'while' after do-body");
     expect(TK::LParen);
     auto cond = parseExpr();
@@ -2334,7 +2343,7 @@ StmtPtr Parser::parseForStmt() {
     if (!cur().is(TK::RParen)) incr = parseExpr();
     expect(TK::RParen);
 
-    auto body = parseStmt();
+    auto body = parseBody("a loop");
     return std::make_unique<ForStmt>(std::move(init), std::move(cond),
                                      std::move(incr), std::move(body), loc);
 }
@@ -2577,7 +2586,7 @@ StmtPtr Parser::parseExprStmt() {
 StmtPtr Parser::parseDeferStmt(bool isErrDefer) {
     auto loc = cur().loc;
     consume(); // eat 'defer' or 'errdefer'
-    auto body = parseStmt();
+    auto body = parseBody(isErrDefer ? "'errdefer'" : "'defer'");
     return std::make_unique<DeferStmt>(std::move(body), loc, isErrDefer);
 }
 

@@ -21,4 +21,27 @@ int f(int n, double d, struct S s, []int sl, ?int o, int* p) {
     long k = (long)a;   // EXPECT-ERROR: cannot cast 'int[3]' to 'long'
     return 0;
 }
+union U { int i; long l; };
+int h(union U u) { return 0; }
+int k() { return h(U); }   // EXPECT-ERROR: 'U' is a type, not a value
+int g(int n, double d, float x, struct S s, int* p, int* q, fn void() cb, ?int o, vec<float, 4> v, vec<int, 4> w) {
+    unsafe {
+        p &= q;   // EXPECT-ERROR: compound assignment requires numeric types, not 'int*'
+        p += q;   // EXPECT-ERROR: compound assignment requires numeric types, not 'int*'
+        p *= 2;   // EXPECT-ERROR: cannot convert 'int' to 'int*'
+        cb /= cb;   // EXPECT-ERROR: compound assignment requires numeric types
+        o += n;   // EXPECT-ERROR: compound assignment requires numeric types
+        s += s;   // EXPECT-ERROR: write 'a = a + b' to use an overloaded operator
+        d %= d;   // EXPECT-ERROR: this operator requires integer types, not 'double'
+        x <<= n;   // EXPECT-ERROR: this operator requires integer types, not 'float'
+        v |= v;   // EXPECT-ERROR: this operator requires integer types
+        v = v % v;   // EXPECT-ERROR: this operator requires integer elements
+        d = d % d;   // EXPECT-ERROR: '%' requires integer types, not 'double'
+        q = p * n;   // EXPECT-ERROR: invalid pointer arithmetic on 'int*' and 'int'
+        q = p + q;   // EXPECT-ERROR: invalid pointer arithmetic on 'int*' and 'int*'
+        q = p + d;   // EXPECT-ERROR: invalid pointer arithmetic on 'int*' and 'double'
+        q = n - p;   // EXPECT-ERROR: invalid pointer arithmetic on 'int' and 'int*'
+    }
+    return 0;
+}
 int main() { return 0; }

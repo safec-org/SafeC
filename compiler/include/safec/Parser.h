@@ -244,6 +244,7 @@ private:
 
     // ── Statements ────────────────────────────────────────────────────────────
     StmtPtr parseStmt();
+    StmtPtr parseBody(const char *of);
     std::unique_ptr<CompoundStmt> parseCompoundStmt();
     StmtPtr parseIfStmt();
     StmtPtr parseWhileStmt();

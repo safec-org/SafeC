@@ -1475,7 +1475,7 @@ void CodeGen::genStmt(Stmt &s, FnEnv &env) {
                     cond = builder_.CreateICmpNE(cond,
                         llvm::ConstantInt::get(cond->getType(), 0), "ifconst.cond");
                 auto *thenBB  = llvm::BasicBlock::Create(ctx_, "ifconst.then", env.fn);
-                auto *elseBB  = llvm::BasicBlock::Create(ctx_, "ifconst.else", env.fn);
+                auto *elseBB  = ics.else_ ? llvm::BasicBlock::Create(ctx_, "ifconst.else", env.fn) : nullptr;
                 auto *mergeBB = llvm::BasicBlock::Create(ctx_, "ifconst.merge", env.fn);
                 if (cond) builder_.CreateCondBr(cond, thenBB, ics.else_ ? elseBB : mergeBB);
                 builder_.SetInsertPoint(thenBB);
@@ -3018,6 +3018,11 @@ llvm::Value *CodeGen::genAddrOf(UnaryExpr &e, FnEnv &env) {
 llvm::Value *CodeGen::genDeref(UnaryExpr &e, FnEnv &env, bool wantAddr) {
     auto *ptr = genExpr(*e.operand, env);
     if (wantAddr) return ptr; // already a pointer
+    TypePtr opTy = e.operand->type;
+    TypePtr pointee = !opTy ? nullptr
+                    : opTy->kind == TypeKind::Pointer   ? static_cast<PointerType &>(*opTy).base
+                    : opTy->kind == TypeKind::Reference ? static_cast<ReferenceType &>(*opTy).base : nullptr;
+    if (pointee && pointee->kind == TypeKind::Function) return ptr;   // '*f' is f
     auto *baseTy = e.type ? lowerType(e.type) : llvm::Type::getInt32Ty(ctx_);
     auto *ld = builder_.CreateLoad(baseTy, ptr, pointeeIsVolatile(e.operand->type), "deref");
     tagAccess(ld, e.type, &e);
@@ -3249,6 +3254,20 @@ llvm::Value *CodeGen::genBinary(BinaryExpr &e, FnEnv &env) {
         phi->addIncoming(llvm::ConstantInt::getTrue(ctx_), lhsBB);
         phi->addIncoming(rhsVal, rhsEndBB);
         return phi;
+    }
+
+    // 'n + p' / 'n + arr' is 'p + n' (n is still evaluated first).
+    auto addressLike = [](const TypePtr &t) {
+        return t && (t->kind == TypeKind::Pointer || t->kind == TypeKind::Array);
+    };
+    if (e.op == BinaryOp::Add && addressLike(e.right->type) && !addressLike(e.left->type)) {
+        auto *n = indexToI64(builder_, genExpr(*e.left, env), e.left->type);
+        bool arr = e.right->type->kind == TypeKind::Array;
+        auto *base = arr ? decayArrayToPtr(*e.right, env) : genExpr(*e.right, env);
+        auto *elemTy = lowerType(arr ? static_cast<ArrayType &>(*e.right->type).element
+                                     : static_cast<PointerType &>(*e.right->type).base);
+        if (elemTy->isVoidTy()) elemTy = llvm::Type::getInt8Ty(ctx_);
+        return builder_.CreateGEP(elemTy, base, n, "ptrarith");
     }
 
     // Array+int arithmetic: T[N] + int → T* via GEP (array decay)
@@ -4751,6 +4770,21 @@ llvm::Value *CodeGen::genCast(CastExpr &e, FnEnv &env) {
 }
 
 // ── Assignment ────────────────────────────────────────────────────────────────
+static BinaryOp compoundOp(AssignOp op) {
+    switch (op) {
+    case AssignOp::SubAssign: return BinaryOp::Sub;
+    case AssignOp::MulAssign: return BinaryOp::Mul;
+    case AssignOp::DivAssign: return BinaryOp::Div;
+    case AssignOp::ModAssign: return BinaryOp::Mod;
+    case AssignOp::AndAssign: return BinaryOp::BitAnd;
+    case AssignOp::OrAssign:  return BinaryOp::BitOr;
+    case AssignOp::XorAssign: return BinaryOp::BitXor;
+    case AssignOp::ShlAssign: return BinaryOp::Shl;
+    case AssignOp::ShrAssign: return BinaryOp::Shr;
+    default:                  return BinaryOp::Add;
+    }
+}
+
 llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
     // Vector-lane assignment: 'v[i] = x' on a vec<T,N> (std::simd). Same
     // shape as the bitfield case below — read the whole SSA value, modify
@@ -4770,14 +4804,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
             llvm::Value *newVal = rhs;
             if (e.op != AssignOp::Assign) {
                 auto *cur = builder_.CreateExtractElement(oldVec, idx, "vec.cur");
-                BinaryOp binOp;
-                switch (e.op) {
-                case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-                case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-                case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-                case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-                default:                  binOp = BinaryOp::Add; break;
-                }
+                BinaryOp binOp = compoundOp(e.op);
                 newVal = applyBinaryOp(binOp, cur, rhs, se.type);
             }
             auto *newVec = builder_.CreateInsertElement(oldVec, newVal, idx, "vec.new");
@@ -4820,20 +4847,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
 
             llvm::Value *newVal = rhs;
             if (e.op != AssignOp::Assign) {
-                BinaryOp binOp;
-                switch (e.op) {
-                case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-                case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-                case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-                case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-                case AssignOp::ModAssign: binOp = BinaryOp::Mod; break;
-                case AssignOp::AndAssign: binOp = BinaryOp::BitAnd; break;
-                case AssignOp::OrAssign:  binOp = BinaryOp::BitOr;  break;
-                case AssignOp::XorAssign: binOp = BinaryOp::BitXor; break;
-                case AssignOp::ShlAssign: binOp = BinaryOp::Shl;    break;
-                case AssignOp::ShrAssign: binOp = BinaryOp::Shr;    break;
-                default:                  binOp = BinaryOp::Add;   break;
-                }
+                BinaryOp binOp = compoundOp(e.op);
                 newVal = applyBinaryOp(binOp, curVal, rhs, fd->type);
             }
 
@@ -4867,20 +4881,7 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
         // Compound assignment: load LHS, apply op, store
         auto *cur = builder_.CreateLoad(lhsTy, addr, vol, "cur");
         tagAccess(cur, e.lhs->type, e.lhs.get());
-        BinaryOp binOp;
-        switch (e.op) {
-        case AssignOp::AddAssign: binOp = BinaryOp::Add; break;
-        case AssignOp::SubAssign: binOp = BinaryOp::Sub; break;
-        case AssignOp::MulAssign: binOp = BinaryOp::Mul; break;
-        case AssignOp::DivAssign: binOp = BinaryOp::Div; break;
-        case AssignOp::ModAssign: binOp = BinaryOp::Mod; break;
-        case AssignOp::AndAssign: binOp = BinaryOp::BitAnd; break;
-        case AssignOp::OrAssign:  binOp = BinaryOp::BitOr;  break;
-        case AssignOp::XorAssign: binOp = BinaryOp::BitXor; break;
-        case AssignOp::ShlAssign: binOp = BinaryOp::Shl;    break;
-        case AssignOp::ShrAssign: binOp = BinaryOp::Shr;    break;
-        default:                  binOp = BinaryOp::Add;    break;
-        }
+        BinaryOp binOp = compoundOp(e.op);
         if (e.lhs->type && e.lhs->type->kind == TypeKind::Pointer &&
             (binOp == BinaryOp::Add || binOp == BinaryOp::Sub) && rhs->getType()->isIntegerTy()) {
             // 'p += n' / 'p -= n': advance by n elements, like 'p + n'.
@@ -4892,6 +4893,9 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
             tagAccess(builder_.CreateStore(val, addr, vol), e.lhs->type, e.lhs.get());
             return val;
         }
+        // 'd += n': an integer right side converts to a floating-point left's type.
+        if (lhsTy->isFloatingPointTy() && rhs->getType()->isIntegerTy())
+            rhs = coerceScalar(rhs, lhsTy, e.rhs->type);
         val = applyBinaryOp(binOp, cur, rhs, e.lhs->type);
     }
 

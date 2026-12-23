@@ -260,8 +260,11 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
 
       - name: Fuzz
-        run: python3 SafeC/compiler/tests/fuzz.py build-asan/safec --seconds 300 --seed "$GITHUB_RUN_NUMBER" --keep fuzz-failures
+        # A pull request always gets the same programs, so a failure there is
+        # its own; main gets new ones on every run.
+        run: python3 SafeC/compiler/tests/fuzz.py build-asan/safec --seconds 300 --seed "$SEED" --keep fuzz-failures
         env:
+          SEED: ${{ github.event_name == 'pull_request' && 1 || github.run_number }}
           ASAN_OPTIONS: detect_leaks=0
 
       - name: Upload failing inputs
@@ -317,7 +320,8 @@ jobs:
   # prebuilt SDK archive, not Chocolatey or vcpkg — see that step's comment
   # for why).
   windows:
-    runs-on: windows-latest
+    # Not -latest: that has VS 2026, whose C++ library needs clang 22 or newer.
+    runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - name: Checkout SafeC

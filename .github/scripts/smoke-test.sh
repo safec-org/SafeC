@@ -603,7 +603,9 @@ if sg_in "$WORKDIR/ci_dyapp" /tmp/sg_dybundle.txt bundle; then
                 BOUT="$("$WORKDIR/ci_dyapp/build/ci_dyapp/ci_dyapp.exe" 2>&1)" ;;
         linux)
             DEB="$(ls "$WORKDIR"/ci_dyapp/build/ci-dyapp_0.1.0_*.deb 2>/dev/null | head -1)"
-            if [[ -n "$DEB" ]] && dpkg-deb --contents "$DEB" | grep -q "usr/lib/ci-dyapp/libci_dylib.so"; then
+            # Not 'dpkg-deb | grep -q': under pipefail that fails when grep
+            # stops reading first.
+            if [[ -n "$DEB" && "$(dpkg-deb --contents "$DEB")" == *"usr/lib/ci-dyapp/libci_dylib.so"* ]]; then
                 rm -rf "$WORKDIR/deb_x" && dpkg -x "$DEB" "$WORKDIR/deb_x" &&
                     BOUT="$("$WORKDIR/deb_x/usr/bin/ci_dyapp" 2>&1)"
             fi ;;

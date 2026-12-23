@@ -19,3 +19,11 @@ void f() {
     int y = 2;   // EXPECT-ERROR: redefinition of 'y'
 }
 int main() { return 0; }
+generic<E> struct Holder { Nope; E v; int tag; };   // EXPECT-ERROR: field 'Nope' has unknown type 'Nope'
+Nope from_nowhere(int a);
+int use_nope() {
+    struct Holder<int> h;
+    h.tag = 1;
+    from_nowhere(1);   // EXPECT-ERROR: the result of this call has unknown type 'Nope'
+    return h.tag;
+}

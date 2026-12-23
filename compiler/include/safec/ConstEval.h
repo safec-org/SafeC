@@ -169,7 +169,7 @@ private:
     void checkFunctionForConstevalCalls(const FunctionDecl &fn, bool inConstContext);
     void checkStmtForConstevalCalls(const Stmt &s, bool inConstContext);
     void checkExprForConstevalCalls(const Expr &e, bool inConstContext);
-    void resolveIfConstInStmt(Stmt &s);  // fill constResult on IfConstStmt nodes
+    void resolveIfConstInStmt(Stmt &s, bool constFn);  // fill constResult on IfConstStmt nodes
 
     // ── Helpers ───────────────────────────────────────────────────────────────
     FunctionDecl *lookupFn(const std::string &name) const;

@@ -206,6 +206,7 @@ void t_x509() {
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "test.example"), 0);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.0.0.1"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.0.0.2"), 0);
+        ASSERT_EQ(x509_match_host(ld[..], &leaf, "127.1"), 0);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "::1"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "[0:0::1]"), 1);
         ASSERT_EQ(x509_match_host(ld[..], &leaf, "::2"), 0);
@@ -676,10 +677,11 @@ void t_openssl_s_server() {
     s_server_stop();
 }
 
+// perl for the time limit: macOS has no timeout(1).
 static int s_client(const &char extra, const &char expect) {
     unsafe {
         char cmd[1200];
-        sprintf(cmd, "cd " FX " && printf 'GET / HTTP/1.0\\r\\n\\r\\n' | timeout 10 openssl s_client -connect 127.0.0.1:%d "
+        sprintf(cmd, "cd " FX " && printf 'GET / HTTP/1.0\\r\\n\\r\\n' | perl -e 'alarm 10; exec @ARGV' openssl s_client -connect 127.0.0.1:%d "
                      "-servername localhost -CAfile root.pem -verify_return_error -verify_hostname localhost -quiet %s "
                      "2>/dev/null | grep -q '%s'", g_srv_port, extra, expect);
         return sys_system(cmd) == 0;
@@ -783,8 +785,9 @@ void t_https() {
             ASSERT_TRUE(fok);
             ASSERT_STR_EQ(r.body.as_ptr(), "posted body");
             r.free();
-            // a name the certificate doesn't have
-            sprintf(url, "https://127.0.0.2:%d/hello", (int)srv.port);
+            // a name the certificate doesn't have (another spelling of
+            // 127.0.0.1: macOS has no 127.0.0.2 on its loopback interface)
+            sprintf(url, "https://127.1:%d/hello", (int)srv.port);
             r = http_fetch("GET", url, null, str_bytes(""), &o, null, &fok);
             ASSERT_FALSE(fok);
             ASSERT_EQ(te.code, TLS_ERR_CERT_HOSTNAME);
@@ -827,6 +830,7 @@ void t_wss_sse() {
         struct TlsConfig tc = TlsConfig::new();
         tc.use_system_roots = 0;
         tc.set_ca_file(FX "root.pem");
+        tc.min_version = TLS_VERSION_1_3;   // all the SafeC server speaks; SecureTransport can't
         char url[128];
         sprintf(url, "wss://localhost:%d/ws", (int)srv.port);
         int wok = 0;
