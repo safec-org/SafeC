@@ -32,9 +32,20 @@
 
 extern int printf(const char* f, ...);
 extern int sprintf(char* b, const char* f, ...);
+#if defined(_WIN32)
+extern int _putenv_s(const char* name, const char* value);
+static int setenv(const char* name, const char* value, int overwrite) { unsafe { return _putenv_s(name, value); } }
+static int unsetenv(const char* name) { unsafe { return _putenv_s(name, ""); } }
+#else
 extern int setenv(const char* name, const char* value, int overwrite);
 extern int unsetenv(const char* name);
+#endif
+#if defined(_WIN32)
+extern int closesocket(unsigned long long fd);
+static int close(int fd) { unsafe { return closesocket((unsigned long long)fd); } }   // only sockets here
+#else
 extern int close(int fd);
+#endif
 
 #define FX "fixtures/tls/"
 // The OpenSSL backend, by name (TLS_BACKEND_OS is another library on
@@ -311,7 +322,11 @@ void t_config() {
         ASSERT_STR_EQ(tls_impl_name(TLS_IMPL_SAFEC), "safec");
         ASSERT_STR_EQ(tls_error_name(TLS_ERR_CERT_HOSTNAME), "certificate name mismatch");
         ASSERT_EQ(tls_backend_available(TLS_IMPL_SAFEC), 1);
+#if defined(_WIN32)
+        ASSERT_EQ(tls_backend_available(TLS_IMPL_SCHANNEL), 1);
+#else
         ASSERT_EQ(tls_backend_available(TLS_IMPL_SCHANNEL), 0);
+#endif
         ASSERT_TRUE(tls_name_is_ip_("10.0.0.1"));
         ASSERT_TRUE(tls_name_is_ip_("fe80::1"));
         ASSERT_FALSE(tls_name_is_ip_("example.com"));
@@ -320,7 +335,12 @@ void t_config() {
         printf("    libssl %s; default backend: %s\n", os ? "loads" : "not found", tls_impl_name(tls_default_impl()));
         setenv("SAFEC_TLS", "safec", 1);
         ASSERT_EQ(tls_default_impl(), TLS_IMPL_SAFEC);
-#if !defined(__APPLE__)
+#if defined(_WIN32)
+        setenv("SAFEC_TLS", "os", 1);
+        ASSERT_EQ(tls_default_impl(), TLS_IMPL_SCHANNEL);
+        unsetenv("SAFEC_TLS");
+        ASSERT_EQ(tls_default_impl(), TLS_IMPL_SCHANNEL);
+#elif !defined(__APPLE__)
         setenv("SAFEC_TLS", "os", 1);
         ASSERT_EQ(tls_default_impl(), TLS_IMPL_OPENSSL);
         unsetenv("SAFEC_TLS");

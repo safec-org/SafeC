@@ -113,6 +113,17 @@ release tags.
 - `t.1.0` parses as two tuple accesses.
 - `GuiTypeface::load_memory()` with an empty buffer kept a pointer to its
   own stack; `LFQueue::drop()` read its slice after freeing it.
+- A cast to an array type (`(int[])0`) crashed the compiler; it is an error.
+- **Windows.** std's own tests run there now, which found: programs using
+  `std/ml` didn't link (two weak definitions of one function), nor did ones
+  using `fenv_raise`, `signal_kill` or `signal_pause`; `FE_*` had Linux's
+  values; `signal_raise` of a signal Windows doesn't have ended the program
+  (it returns -1); a refused async connect could be reported as connected;
+  a pipe's end of file was an error, and a pipe held 4 KB instead of 64;
+  `time_gmtime` and `time_localtime` returned zeros; `mutex_trylock`
+  succeeded in the thread that already held the lock.
+- `TestSuite` flushes after each test, so a crash or hang in a later one
+  doesn't lose the results so far.
 
 ## [1.0.0-beta-7] - 2026-10-27
 

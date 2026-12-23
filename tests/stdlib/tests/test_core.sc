@@ -446,7 +446,7 @@ void t_core_extra() {
         ASSERT_STR_EQ((const char*)hb, "0xff");
         io_fmt_uint(hb[0..32], 7ULL);
         ASSERT_STR_EQ((const char*)hb, "7");
-        io_fmt_float_prec(hb[0..32], 1.25, 1);
+        io_fmt_float_prec(hb[0..32], 1.24, 1);   // not a tie: C runtimes round those differently
         ASSERT_STR_EQ((const char*)hb, "1.2");
         io_fmt_str(hb[0..32], "xy");
         ASSERT_STR_EQ((const char*)hb, "xy");
@@ -508,11 +508,15 @@ void t_env() {
         ASSERT_TRUE(near_d(time_diff(100LL, 40LL), 60.0, 0.0));
         ASSERT_EQ(time_elapsed_ns(5LL, 12LL), 7);
         struct TimeFields tm;
+#if defined(_WIN32)
+        ASSERT_FALSE(time_parse("2024-02-29", "%Y-%m-%d", &tm));   // no strptime there
+#else
         ASSERT_TRUE(time_parse("2024-02-29 13:45:10", "%Y-%m-%d %H:%M:%S", &tm));
         ASSERT_EQ(tm.year, 124);
         ASSERT_EQ(tm.mon, 1);
         ASSERT_EQ(tm.mday, 29);
         ASSERT_EQ(tm.hour, 13);
+#endif
         tm = time_gmtime(951782400LL);            // 2000-02-29 00:00:00 UTC
         ASSERT_EQ(tm.year, 100);
         ASSERT_EQ(tm.mday, 29);
@@ -548,6 +552,24 @@ static int gSigCount = 0;
 static void on_usr1(int sig) { gSigCount = gSigCount + sig; }
 extern int getpid();
 
+#if defined(_WIN32)
+void t_signals() {
+    unsafe {
+        ASSERT_EQ(signal_handle(SIG_TERM(), on_usr1), 0);
+        ASSERT_EQ(signal_raise(SIG_TERM()), 0);
+        ASSERT_EQ(gSigCount, SIG_TERM());
+        ASSERT_EQ(signal_handle(SIG_TERM(), on_usr1), 0);   // delivery reset it
+        ASSERT_EQ(signal_kill(getpid(), SIG_TERM()), 0);
+        ASSERT_EQ(gSigCount, 2 * SIG_TERM());
+        signal_ignore(SIG_INT());
+        ASSERT_EQ(signal_raise(SIG_INT()), 0);       // ignored: still alive
+        signal_default(SIG_TERM());
+        ASSERT_EQ(signal_kill(getpid(), 0), 0);      // signal 0: existence check only
+        ASSERT_EQ(signal_raise(SIG_USR1()), -1);     // no such signal there
+        ASSERT_EQ(signal_handle(SIG_USR1(), on_usr1), -1);
+    }
+}
+#else
 void t_signals() {
     unsafe {
         ASSERT_EQ(signal_handle(SIG_USR1(), on_usr1), 0);
@@ -561,6 +583,7 @@ void t_signals() {
         ASSERT_EQ(signal_kill(getpid(), 0), 0);      // signal 0: existence check only
     }
 }
+#endif
 
 int main() {
     struct TestSuite t = TestSuite::new();
