@@ -620,7 +620,11 @@ void t_connect_timeout() {
         long long t0 = time_mono_ns();
         int fd = tcp_connect_timeout(lo, closedPort, 2000);
         ASSERT_EQ(fd, -1);
+#if defined(_WIN32)   // it retries a refused connect for about 2 s: the limit applies
+        ASSERT_TRUE(ms_since(t0) < 3000LL);
+#else
         ASSERT_TRUE(ms_since(t0) < 1000LL);
+#endif
 
         // tcp_wait_connected (no time limit of its own) on the same two
         // outcomes.
