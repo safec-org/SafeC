@@ -40,12 +40,11 @@ void scoped_scope_end() {
     {
         struct Counter c; c.n = 0;
         h = spawn_scoped(work, &c);
-    }                                     // EXPECT-ERROR: 'c' goes away while the thread started by spawn_scoped may still be using it
-    join(h);
+    }                                     // joins the thread, then c goes away
+    join(h);                              // EXPECT-ERROR: this thread was already joined, where the block that started it with spawn_scoped ended
 }
 
-// Returning joins every scoped thread first: a function-level local may
-// stay lent until then.
+// Leaving the block joins the thread: a local may stay lent until then.
 void scoped_until_return() {
     struct Counter c; c.n = 0;
     long long h = spawn_scoped(work, &c);

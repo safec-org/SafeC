@@ -44,27 +44,26 @@ struct FnEnv {
         std::string       label;    // empty = unlabeled
         llvm::BasicBlock *breakBB;
         llvm::BasicBlock *continueBB;
+        size_t breakJoins;      // scopedJoins' size at each target: a jump
+        size_t continueJoins;   // there joins the threads above it
     };
     std::vector<LoopEntry> loopStack;
 
     void pushLoop(llvm::BasicBlock *brk, llvm::BasicBlock *cont,
                   const std::string &lbl = "") {
-        loopStack.push_back({lbl, brk, cont});
+        loopStack.push_back({lbl, brk, cont, scopedJoins.size(), scopedJoins.size()});
+    }
+    // A switch is a target for 'break' only; 'continue' keeps the enclosing one.
+    void pushSwitch(llvm::BasicBlock *brk) {
+        auto *loop = loopStack.empty() ? nullptr : &loopStack.back();
+        loopStack.push_back({"", brk, loop ? loop->continueBB : nullptr, scopedJoins.size(),
+                             loop ? loop->continueJoins : 0});
     }
     void popLoop() { if (!loopStack.empty()) loopStack.pop_back(); }
 
-    llvm::BasicBlock *breakBB(const std::string &lbl = "") const {
-        if (lbl.empty())
-            return loopStack.empty() ? nullptr : loopStack.back().breakBB;
+    const LoopEntry *target(const std::string &lbl) const {
         for (auto it = loopStack.rbegin(); it != loopStack.rend(); ++it)
-            if (it->label == lbl) return it->breakBB;
-        return nullptr;
-    }
-    llvm::BasicBlock *continueBB(const std::string &lbl = "") const {
-        if (lbl.empty())
-            return loopStack.empty() ? nullptr : loopStack.back().continueBB;
-        for (auto it = loopStack.rbegin(); it != loopStack.rend(); ++it)
-            if (it->label == lbl) return it->continueBB;
+            if (lbl.empty() || it->label == lbl) return &*it;
         return nullptr;
     }
 
@@ -75,10 +74,29 @@ struct FnEnv {
     // genCompound has already restored the bindings of blocks they were
     // declared in, so each one is emitted with its own snapshot.
     std::vector<std::unordered_map<std::string, llvm::AllocaInst *>> deferLocals;
-    // spawn_scoped handles awaiting their implicit join: (deferList.size()
-    // at registration, alloca holding the i64 handle). Joined by
-    // emitDefers in the same LIFO order as the defers around them.
-    std::vector<std::pair<size_t, llvm::Value *>> scopedJoins;
+    // The spawn_scoped calls of the blocks being emitted, innermost last.
+    // Each block joins its own when it ends (see endBlock). 'live' says at
+    // run time whether the call has started a thread that nothing joined
+    // yet: the call may be in a branch not taken, and join(h) may come first.
+    struct ScopedJoin {
+        size_t            defers;   // deferList.size() at the call, for emitDefers' order
+        llvm::AllocaInst *handle;
+        llvm::AllocaInst *live;
+    };
+    std::vector<ScopedJoin> scopedJoins;
+    // The blocks being emitted, outermost first: which one (the statement or
+    // switch case), and scopedJoins' size where it starts.
+    struct Block { const void *key; size_t joins; };
+    std::vector<Block> blocks;
+    // Each label's enclosing blocks, and, once it was emitted, what was
+    // pending where they start and at the label itself: what a goto there keeps.
+    struct LabelInfo {
+        std::vector<const void *> blocks;
+        std::vector<size_t>       blockJoins;
+        size_t                    joins = 0;
+        bool                      emitted = false;
+    };
+    std::unordered_map<std::string, LabelInfo> labelInfo;
     bool                hasError = false; // set by TryExpr on null path
 
     // Goto/label support: forward-declared basic blocks for labels
@@ -156,9 +174,12 @@ private:
 
     // ── Statement codegen ──────────────────────────────────────────────────────
     void genStmt(Stmt &s, FnEnv &env);
-    void collectGotoLabels(Stmt &s, FnEnv &env); // pre-create BBs for goto labels
+    // pre-create BBs for goto labels; 'blocks': those around s (FnEnv::LabelInfo)
+    void collectGotoLabels(Stmt &s, FnEnv &env, std::vector<const void *> &blocks);
     bool stmtHasGotoLabel(Stmt &s);              // a goto target inside s
+    void genStmtList(std::vector<StmtPtr> &body, FnEnv &env);
     void genCompound(CompoundStmt &s, FnEnv &env);
+    void genLoopBody(Stmt &body, FnEnv &env);
     void genIf(IfStmt &s, FnEnv &env);
     void genWhile(WhileStmt &s, FnEnv &env);
     void genFor(ForStmt &s, FnEnv &env);
@@ -208,7 +229,15 @@ private:
     // function): runs *both* — general cleanup ('defer') still needs to
     // happen, plus whatever error-specific cleanup ('errdefer') was
     // registered.
+    // Both also join every scoped thread still running.
     void emitDefers(FnEnv &env, bool isErrorPath = false);
+    // Joins the scoped threads above the first 'keep', newest first. They
+    // stay registered: the same ones are joined again on other paths.
+    void emitScopedJoins(FnEnv &env, size_t keep);
+    void emitScopedJoin(const FnEnv::ScopedJoin &j, FnEnv &env);
+    void beginBlock(FnEnv &env, const void *key) { env.blocks.push_back({key, env.scopedJoins.size()}); }
+    void endBlock(FnEnv &env);
+    size_t joinsKeptByGoto(FnEnv &env, const std::string &label) const;
 
     // ── Expression codegen ────────────────────────────────────────────────────
     // Returns the LLVM value of the expression (always an rvalue / load result)
@@ -293,7 +322,9 @@ private:
     //     a vendor/third-party thread library.
     enum class ThreadBackend { Pthread, Win32, Hook };
     ThreadBackend selectThreadBackend() const;
-    llvm::Value *genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env);
+    // 'started' (optional) gets an i1: whether there is a thread to join.
+    llvm::Value *genThreadCreate(llvm::Value *fnVal, llvm::Value *argVal, FnEnv &env,
+                                 llvm::Value **started = nullptr);
     void         genThreadJoin(llvm::Value *handleVal, FnEnv &env);
     llvm::Value *stepByOne(llvm::Value *v, llvm::Type *ty, const TypePtr &srcTy, int dir);
     llvm::Value *genSpawn(SpawnExpr &e, FnEnv &env);

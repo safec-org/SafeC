@@ -27,17 +27,17 @@ void* consumer(void* arg) {
 
 // Demonstrate scoped spawn: thread is guaranteed to join before scope exit
 void scoped_demo(void* ch) {
-    // spawn_scoped guarantees the thread joins before this scope exits
-    // A raw void* argument can't be checked for thread safety: the call
-    // must be in an unsafe block (the channel handle is safe to share).
-    long long handle = 0;
-    unsafe { handle = spawn_scoped(producer, ch); }
-
-    // Main thread can receive
+    // spawn_scoped guarantees the thread joins before the enclosing block
+    // ends. A raw void* argument can't be checked for thread safety: the call
+    // must be in an unsafe block (the channel handle is safe to share), and
+    // that is the block the thread belongs to.
     int result = 0;
-    unsafe { chan_recv(ch, (void*)&result); }
+    unsafe {
+        spawn_scoped(producer, ch);
 
-    // Thread auto-joins when scope exits (via deferred join)
+        // Main thread can receive
+        chan_recv(ch, (void*)&result);
+    }   // the thread is joined here
 }
 
 int main() {

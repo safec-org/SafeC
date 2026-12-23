@@ -64,6 +64,8 @@
 
 #include "safec/Sema.h"
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <functional>
@@ -355,11 +357,13 @@ struct State {
     std::map<OwnKey, uint8_t> own;                       // owned slot -> kO* bits
     std::map<int, std::vector<OwnKey>> tok;              // borrow token -> the owned slots it borrows
     std::map<int, std::vector<int>> lent;                // object lent to a scoped thread -> handle tokens
+    std::map<int, std::vector<int>> handles;             // variable -> the threads it may be the handle of (see setHandle)
     bool operator==(const State &o) const {
         if (live != o.live) return false;
         if (!live) return true;
         return mem == o.mem && invalid == o.invalid && extReset == o.extReset && deep == o.deep &&
-               after == o.after && marks == o.marks && own == o.own && tok == o.tok && lent == o.lent;
+               after == o.after && marks == o.marks && own == o.own && tok == o.tok && lent == o.lent &&
+               handles == o.handles;
     }
     bool operator!=(const State &o) const { return !(*this == o); }
 };
@@ -461,6 +465,7 @@ private:
     void walkBody();
     void stmt(Stmt &s);
     void loop(const Stmt &s, Expr *cond, Stmt *body, Expr *incr, bool doWhile, const std::string &label);
+    void loopBody(Stmt *body);
     void loopOnce(Expr *cond, Stmt *body, Expr *incr, bool doWhile, const std::string &label,
                   bool alwaysTrue, State &back, State &exitS);
     void doReturn(bool isError);
@@ -505,22 +510,38 @@ private:
         bool pseudo = false;   // *self of a destructor ('consume' method)
     };
     std::unordered_map<int, OwnVar> ownVars_;
-    struct Frame { const Stmt *s; std::vector<int> objs; std::vector<int> locals; };
+    struct Frame {
+        const Stmt *s; std::vector<int> objs; std::vector<int> locals;
+        bool joins = true;   // a block CodeGen joins scoped threads at the end of
+    };
     // Scoped threads: the referents lent to each (State::lent) and where.
-    struct SpawnInfo { SourceLocation loc; bool mut; bool sync; };   // sync: a synchronized type, still usable here
+    struct SpawnInfo {
+        SourceLocation loc; bool mut;
+        bool sync;      // a synchronized type, still usable here
+        size_t frame;   // the block that joins it (index in frames_)
+        int pos;        // its statement (order_)
+    };
     std::unordered_map<int, SpawnInfo> spawns_;               // token -> spawn site
     std::unordered_map<const Expr *, int> spawnTok_;          // spawn_scoped call -> token
-    std::unordered_map<int, int> handleTok_;                  // handle variable -> token
     struct LocalInfo { std::string name; SourceLocation decl; };
     std::unordered_map<int, LocalInfo> locals_;               // every local declared
     void lendCheck(int obj, SourceLocation loc, bool write);
     void lendExit(int obj, SourceLocation loc);
+    // State::handles: a thread's token, ~token once its block joined it,
+    // kNotScoped for any other value. handles[kLost]: threads whose handle
+    // was overwritten, so that join(h) may no longer mean them.
+    static constexpr int kLost = -1, kNotScoped = INT_MAX;
+    void setHandle(const std::vector<CellRef> &dst, const Expr *value);
+    void joinHandle(const Expr &h, SourceLocation loc);
+    void joinScoped(size_t frame, int afterPos = INT_MAX);
+    bool isBody(const Frame &f) const { return f.s == fn_.body.get(); }
     std::string objName(int obj) const;
     std::vector<Frame> frames_;
     std::vector<const Expr *> pending_;                 // must-drop temporaries not yet consumed
     std::map<OwnKey, SourceLocation> goneAt_;           // where a slot was last dropped/moved
     std::vector<std::set<const VarDecl *>> deferVars_;  // parallel to defers_: variables each defer names
     std::unordered_map<std::string, std::set<const Stmt *>> labelScopes_; // label -> enclosing blocks
+    std::unordered_map<std::string, int> labelPos_;                       // label -> its statement (order_)
     bool isDtor_ = false;          // fn_ is drop() or a 'consume' method
     bool refDropReported_ = false;
     void refDropCheck(const Expr *place, SourceLocation loc);
@@ -1255,6 +1276,8 @@ State Walker::join(const State &a, const State &b) {
     for (auto &kv : b.tok) sortedUnion(r.tok[kv.first], kv.second);
     r.lent = a.lent;
     for (auto &kv : b.lent) sortedUnion(r.lent[kv.first], kv.second);
+    r.handles = a.handles;
+    for (auto &kv : b.handles) sortedUnion(r.handles[kv.first], kv.second);
     return r;
 }
 
@@ -1607,13 +1630,7 @@ EV Walker::rval(Expr &e) {
             EV v = rval(*ae.rhs);
             if (owned) ownMove(*ae.rhs, v, kOMove);
             auto dst = lval(*ae.lhs);
-            {   // 'h = spawn_scoped(...)': h is that thread's handle
-                const Expr *re = ae.rhs.get();
-                while (re && re->kind == ExprKind::Cast) re = static_cast<const CastExpr *>(re)->operand.get();
-                auto st = spawnTok_.find(re);
-                if (st != spawnTok_.end() && dst.size() == 1 && objs_[dst[0].obj].kind == OK::Local)
-                    handleTok_[dst[0].obj] = st->second;
-            }
+            setHandle(dst, ae.rhs.get());
             if (owned) ownAssign(dst, e.loc); else ownUse(dst, e.loc, true);
             if (v.agg) { copyAgg(dst, v.cells); return v; }
             if (isTracked(lt) || !v.v.empty()) write(dst, v.v);
@@ -1725,7 +1742,7 @@ EV Walker::rval(Expr &e) {
         for (auto &arm : me.arms) {
             cur_ = base;
             size_t nb = binds_.size();
-            frames_.push_back({nullptr, {}, {}});
+            frames_.push_back({nullptr, {}, {}, /*joins=*/false});
             for (auto &p : arm.patterns) {
                 bindPattern(p, subj, me.subject->type);
                 if (moving) ownBind(p, me.subject->loc);
@@ -2114,7 +2131,9 @@ EV Walker::evalCallInner(CallExpr &e) {
             int tok = intern("S" + ptrKey(&e), objInfo(OK::Token));
             const ReferenceType *rt = refOf(e.args[1]->type);
             bool sync = rt && drv_.sema.threadSafety(rt->base, true, true).empty();
-            spawns_[tok] = {e.loc, rt ? rt->mut : true, sync};
+            size_t frame = frames_.size() - 1;
+            while (frame > 0 && !frames_[frame].joins) --frame;
+            spawns_[tok] = {e.loc, rt ? rt->mut : true, sync, frame, curPos_};
             spawnTok_[&e] = tok;
             for (auto &x : args[1].v) {
                 int b = canonBase(x.obj);
@@ -2133,15 +2152,8 @@ EV Walker::evalCallInner(CallExpr &e) {
                 if (cn == "chan_send") ownConsumeCells(cells, kOMove, e.loc, e.args[1].get());
                 else ownAssign(cells, e.loc);
             }
-        } else if (cn == "__safec_join" && !e.args.empty() && e.args[0] &&
-                   e.args[0]->kind == ExprKind::Ident && static_cast<IdentExpr &>(*e.args[0]).resolved) {
-            auto ht = handleTok_.find(varObj(static_cast<IdentExpr &>(*e.args[0]).resolved));
-            if (ht != handleTok_.end())
-                for (auto it = cur_.lent.begin(); it != cur_.lent.end();) {
-                    auto &v = it->second;
-                    v.erase(std::remove(v.begin(), v.end(), ht->second), v.end());
-                    it = v.empty() ? cur_.lent.erase(it) : std::next(it);
-                }
+        } else if (cn == "__safec_join" && !e.args.empty() && e.args[0]) {
+            joinHandle(*e.args[0], e.loc);
         }
     }
     freeLoc_ = e.loc;
@@ -2860,9 +2872,9 @@ bool Walker::keptByDefer(int obj) const {
 }
 
 void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
-    // CodeGen joins the function's scoped threads when it returns, before
-    // the function body's own locals are gone.
-    if (f.s != fn_.body.get() && !cur_.lent.empty())
+    // The block's own scoped threads are joined by now (joinScoped); the
+    // function body's are when it returns, before its locals are gone.
+    if (!isBody(f) && !cur_.lent.empty())
         for (int obj : f.locals) lendExit(obj, loc);
     for (int obj : f.objs) {
         bool keep = keptByDefer(obj);
@@ -2895,16 +2907,18 @@ void Walker::ownExitFrame(const Frame &f, SourceLocation loc, const char *how) {
 }
 
 void Walker::ownExitAbove(size_t depth, SourceLocation loc, const char *how) {
+    joinScoped(depth);
     for (size_t i = frames_.size(); i-- > depth;) ownExitFrame(frames_[i], loc, how);
 }
 
 void Walker::ownExitForGoto(const std::string &label, SourceLocation loc) {
     auto it = labelScopes_.find(label);
     if (it == labelScopes_.end()) return;
-    for (size_t i = frames_.size(); i-- > 0;) {
-        if (frames_[i].s && it->second.count(frames_[i].s)) break;
+    size_t depth = frames_.size();
+    while (depth > 0 && !(frames_[depth - 1].s && it->second.count(frames_[depth - 1].s))) --depth;
+    joinScoped(depth, labelPos_[label]);   // also those it jumps back over
+    for (size_t i = frames_.size(); i-- > depth;)
         ownExitFrame(frames_[i], loc, "when 'goto' leaves its scope");
-    }
 }
 
 std::string Walker::danglingIn(const VSet &v) const {
@@ -3003,10 +3017,84 @@ void Walker::ownBind(const MatchPattern &p, SourceLocation loc) {
 
 
 // ── Scoped threads ──────────────────────────────────────────────────────────
-// spawn_scoped(f, &x) lends x to the new thread until join(h) (or the
-// function's return, where CodeGen joins every scoped thread): meanwhile
-// this thread may not use x (only read it, for a const lend), drop it,
-// free it, or let it go out of scope.
+// spawn_scoped(f, &x) lends x to the new thread until join(h), or until
+// control leaves the enclosing block, where CodeGen joins the thread:
+// meanwhile this thread may not use x (only read it, for a const lend), drop
+// it, free it, or let it go out of scope. Once its block joined a thread,
+// join(h) is an error: it would join the thread twice.
+void Walker::setHandle(const std::vector<CellRef> &dst, const Expr *value) {
+    while (value && value->kind == ExprKind::Cast) value = static_cast<const CastExpr *>(value)->operand.get();
+    auto st = spawnTok_.find(value);
+    int tok = st == spawnTok_.end() ? kNotScoped : st->second;
+    for (auto &c : dst) {
+        auto it = cur_.handles.find(c.obj);
+        if (tok == kNotScoped && it == cur_.handles.end()) continue;   // not a variable that holds handles
+        auto &v = cur_.handles[c.obj];
+        if (dst.size() == 1 && c.path.empty() && objs_[c.obj].kind == OK::Local) {
+            std::vector<int> lost;
+            for (int t : v) if (t >= 0 && t != kNotScoped) lost.push_back(t);
+            v.clear();
+            if (!lost.empty()) sortedUnion(cur_.handles[kLost], lost);
+        }
+        sortedUnion(cur_.handles[c.obj], std::vector<int>{tok});
+    }
+}
+
+void Walker::joinHandle(const Expr &h, SourceLocation loc) {
+    const Expr *x = &h;
+    bool whole = true;   // a variable, not an element or a field
+    for (;;) {
+        if (x->kind == ExprKind::Cast) x = static_cast<const CastExpr *>(x)->operand.get();
+        else if (x->kind == ExprKind::Subscript) { x = static_cast<const SubscriptExpr *>(x)->base.get(); whole = false; }
+        else if (x->kind == ExprKind::Member) { x = static_cast<const MemberExpr *>(x)->base.get(); whole = false; }
+        else break;
+    }
+    if (x->kind != ExprKind::Ident || !static_cast<const IdentExpr *>(x)->resolved) return;
+    auto it = cur_.handles.find(varObj(static_cast<const IdentExpr *>(x)->resolved));
+    if (it == cur_.handles.end()) return;
+    int joined = 0;
+    bool all = true;
+    for (int t : it->second) if (t < 0) joined = t; else all = false;
+    // Which element this is isn't known: only report it if they all are.
+    if (joined && (whole || all)) {
+        reportN(loc, "this thread was already joined, where the block that started it with spawn_scoped ended: "
+                     "join it inside that block, or start it in the block that joins it",
+                {{spawns_[~joined].loc, "the thread was started here"}});
+    }
+    if (!whole) return;
+    std::vector<int> &lost = cur_.handles[kLost];
+    std::set<int> back;
+    for (int t : it->second) if (t >= 0 && std::find(lost.begin(), lost.end(), t) == lost.end()) back.insert(t);
+    for (auto l = cur_.lent.begin(); l != cur_.lent.end();) {
+        auto &v = l->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](int t) { return back.count(t) != 0; }), v.end());
+        l = v.empty() ? cur_.lent.erase(l) : std::next(l);
+    }
+}
+
+// Control leaves the blocks from frames_[frame] in: their threads are joined
+// (as are, for a goto, those started after 'afterPos'), and what was lent to
+// them is back.
+void Walker::joinScoped(size_t frame, int afterPos) {
+    auto done = [&](int t) {
+        if (t < 0 || t == kNotScoped) return false;
+        auto sp = spawns_.find(t);
+        return sp != spawns_.end() && (sp->second.frame >= frame || sp->second.pos > afterPos);
+    };
+    for (auto it = cur_.lent.begin(); it != cur_.lent.end();) {
+        auto &v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(), done), v.end());
+        it = v.empty() ? cur_.lent.erase(it) : std::next(it);
+    }
+    for (auto &kv : cur_.handles) {
+        auto &v = kv.second;
+        if (kv.first == kLost) { v.erase(std::remove_if(v.begin(), v.end(), done), v.end()); continue; }
+        for (int &t : v) if (done(t)) t = ~t;
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    }
+}
+
 std::string Walker::objName(int obj) const {
     auto l = locals_.find(obj);
     if (l != locals_.end()) return "'" + l->second.name + "'";
@@ -3070,17 +3158,28 @@ void Walker::doReturn(bool isError) {
     for (size_t i = defers_.size(); i-- > 0;) {
         if (defers_[i].first >= curPos_) continue;
         const DeferStmt *ds = defers_[i].second;
+        joinScoped(SIZE_MAX, defers_[i].first);   // the threads started after it are joined before it runs
         if (ds->isErrDefer && !isError) continue;
         int savedPos = curPos_;
         if (ds->body) stmt(*ds->body);
         curPos_ = savedPos;
     }
     --inDefer_;
+    joinScoped(0);   // CodeGen joins every scoped thread on the way out
     if (cur_.live) { ownFlush(); ownEndFunction(); }
-    cur_.lent.clear();   // CodeGen joins every scoped thread on the way out
+    cur_.handles.clear();
     exit_ = join(exit_, cur_);
     cur_ = std::move(saved);
     cur_.live = false;
+}
+
+// A loop's body is a block of its own, braces or not (CodeGen's genLoopBody).
+void Walker::loopBody(Stmt *body) {
+    if (!body || body->kind == StmtKind::Compound) { if (body) stmt(*body); return; }
+    frames_.push_back({body, {}, {}});
+    stmt(*body);
+    if (cur_.live) joinScoped(frames_.size() - 1);
+    frames_.pop_back();
 }
 
 void Walker::loopOnce(Expr *cond, Stmt *body, Expr *incr, bool doWhile, const std::string &label,
@@ -3096,12 +3195,12 @@ void Walker::loopOnce(Expr *cond, Stmt *body, Expr *incr, bool doWhile, const st
         dropTemps(f);
         exitS = alwaysTrue ? State{} : std::move(f);
         cur_ = std::move(t);
-        if (body) stmt(*body);
+        loopBody(body);
         cur_ = join(cur_, targets_.back().cont);
         if (incr) { ownFlush(); dropTemps(cur_); rval(*incr); ownFlush(); dropTemps(cur_); }
         back = cur_;
     } else {
-        if (body) stmt(*body);
+        loopBody(body);
         cur_ = join(cur_, targets_.back().cont);
         ownFlush();
         dropTemps(cur_);
@@ -3153,6 +3252,7 @@ void Walker::stmt(Stmt &s) {
             int saved = curPos_;
             auto be = blockEnd_.find(&s);
             if (be != blockEnd_.end()) curPos_ = be->second + 1;
+            if (!isBody(frames_.back())) joinScoped(frames_.size() - 1);
             ownExitFrame(frames_.back(), cs.endLoc, "at the end of its scope");
             curPos_ = saved;
         }
@@ -3201,6 +3301,7 @@ void Walker::stmt(Stmt &s) {
         frames_.push_back({&s, {}, {}});
         if (fs.init) stmt(*fs.init);
         loop(s, fs.cond.get(), fs.body.get(), fs.incr.get(), false, fs.label);
+        if (cur_.live) joinScoped(frames_.size() - 1);
         if (cur_.live) ownExitFrame(frames_.back(), fs.body ? fs.body->loc : s.loc, "after its loop");
         frames_.pop_back();
         break;
@@ -3256,12 +3357,7 @@ void Walker::stmt(Stmt &s) {
         if (cur_.live) ownDeclare(o, vs.resolvedType, vs.init != nullptr, vs.loc, vs.name, vs.decl);
         locals_[o] = {vs.name, vs.loc};
         if (!frames_.empty()) frames_.back().locals.push_back(o);
-        if (vs.init) {
-            const Expr *ie = vs.init.get();
-            while (ie && ie->kind == ExprKind::Cast) ie = static_cast<const CastExpr *>(ie)->operand.get();
-            auto st = spawnTok_.find(ie);
-            if (st != spawnTok_.end()) handleTok_[o] = st->second;
-        }
+        if (vs.init) setHandle({{o, ""}}, vs.init.get());
         break;
     }
     case StmtKind::MultiVarDecl:
@@ -3296,6 +3392,7 @@ void Walker::stmt(Stmt &s) {
                 if (moving) ownBind(p, ms.subject->loc);
             }
             if (arm.body) stmt(*arm.body);
+            if (cur_.live) joinScoped(frames_.size() - 1);
             if (cur_.live) ownExitFrame(frames_.back(), arm.body ? arm.body->loc : s.loc, "at the end of its match arm");
             frames_.pop_back();
             binds_.resize(nb);
@@ -3320,6 +3417,7 @@ void Walker::stmt(Stmt &s) {
             if (c.isDefault) hasDefault = true;
             cur_ = join(dispatch, fall);
             for (auto &b : c.body) if (b) stmt(*b);
+            if (cur_.live) joinScoped(frames_.size() - 1);   // each case is a block
             fall = cur_;
         }
         cur_ = fall;
@@ -3430,18 +3528,25 @@ void Walker::run() {
     }
     {
         std::vector<const Stmt *> stack;
-        std::function<void(Stmt *)> scan = [&](Stmt *st) {
+        std::function<void(Stmt *)> scan;
+        auto scanBody = [&](Stmt *b) {   // see loopBody
+            stack.push_back(b);
+            scan(b);
+            stack.pop_back();
+        };
+        scan = [&](Stmt *st) {
             if (!st) return;
             bool block = st->kind == StmtKind::Compound || st->kind == StmtKind::For || st->kind == StmtKind::Switch;
             if (block) stack.push_back(st);
+            if (st->kind == StmtKind::Label) labelPos_[static_cast<LabelStmt *>(st)->label] = order_[st];
             if (st->kind == StmtKind::Label)
                 labelScopes_[static_cast<LabelStmt *>(st)->label] = std::set<const Stmt *>(stack.begin(), stack.end());
             switch (st->kind) {
             case StmtKind::Compound: for (auto &c : static_cast<CompoundStmt *>(st)->body) scan(c.get()); break;
             case StmtKind::If: scan(static_cast<IfStmt *>(st)->then.get()); scan(static_cast<IfStmt *>(st)->else_.get()); break;
             case StmtKind::IfConst: scan(static_cast<IfConstStmt *>(st)->then.get()); scan(static_cast<IfConstStmt *>(st)->else_.get()); break;
-            case StmtKind::While: case StmtKind::DoWhile: scan(static_cast<WhileStmt *>(st)->body.get()); break;
-            case StmtKind::For: scan(static_cast<ForStmt *>(st)->init.get()); scan(static_cast<ForStmt *>(st)->body.get()); break;
+            case StmtKind::While: case StmtKind::DoWhile: scanBody(static_cast<WhileStmt *>(st)->body.get()); break;
+            case StmtKind::For: scan(static_cast<ForStmt *>(st)->init.get()); scanBody(static_cast<ForStmt *>(st)->body.get()); break;
             case StmtKind::Label: scan(static_cast<LabelStmt *>(st)->body.get()); break;
             case StmtKind::Unsafe: scan(static_cast<UnsafeStmt *>(st)->body.get()); break;
             case StmtKind::Match: for (auto &a : static_cast<MatchStmt *>(st)->arms) scan(a.body.get()); break;

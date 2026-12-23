@@ -114,7 +114,7 @@ gets from the same failures.
 - Regions: `region R { capacity: N }`, `new<R> T`, `arena_mark`,
   `arena_reset`, `arena_free_to`, `arena_destroy`. Heap allocation:
   `new T`, `std::alloc` and `std::dealloc`.
-- `spawn(fn, arg)` and `join(h)`, and `fn_eval`.
+- `spawn(fn, arg)`, `spawn_scoped(fn, arg)` and `join(h)`, and `fn_eval`.
 - `__attribute__((export_name("x")))` exports a function from the module.
 
 ## Library
@@ -177,8 +177,8 @@ These are not implemented, and the error is a parse or name error:
 - **Target**: wasm32. Pointers and references are 4 bytes, `long` is 8,
   `size_t` is `unsigned long`. `sizeof` of a type that contains pointers
   differs from a 64-bit native build.
-- **Threads**: `spawn` runs the function to completion right away, and
-  `join` returns its result. A program that needs real concurrency (one
+- **Threads**: `spawn` and `spawn_scoped` run the function to completion
+  right away, and `join` (or a scoped thread's block ending) does nothing. A program that needs real concurrency (one
   thread waiting for another) won't behave as it does natively.
 - **Memory-flow analysis**: scc's `src/memflow.sc` follows the design of
   safec's `MemoryFlow`. It has three allocation tiers per site, per-cell
@@ -206,7 +206,8 @@ These are not implemented, and the error is a parse or name error:
   markers. It doesn't run safec's ownership checks (leaks, use after drop or
   move, double drops, borrowed drops) or its Send/Sync checks: every type
   satisfies `Send` and `Sync`, so programs safec rejects for those reasons
-  compile.
+  compile. Nor does it check what is lent to a `spawn_scoped` thread, or a
+  `join(h)` after the thread's block has joined it.
 - **Undefined functions**: a function that is declared but never defined,
   and isn't in the runtime, is a compile error (`undefined function 'f'`)
   when the program calls it. Natively that would be a link error.

@@ -1870,7 +1870,10 @@ void Sema::checkFunction(FunctionDecl &fn) {
     collectLabels(*fn.body);
     checkGotoJumps(fn);
 
+    bool outerLoopHead = inLoopHead_;   // an instantiation is checked from inside its caller
+    inLoopHead_ = false;
     checkCompound(*fn.body, fn);
+    inLoopHead_ = outerLoopHead;
 
     checkingPure_ = prevPure;
     functionLabels_.clear();
@@ -2255,7 +2258,9 @@ void Sema::checkIf(IfStmt &s, FunctionDecl &fn) {
 }
 
 void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
+    inLoopHead_ = true;
     TypePtr condTy = checkExpr(*s.cond);
+    inLoopHead_ = false;
     if (!condTy->isError() && !condTy->isInteger() && !condTy->isBool() &&
         condTy->kind != TypeKind::Pointer) {
         diag_.error(s.cond->loc, "while condition must be boolean or numeric");
@@ -2269,8 +2274,10 @@ void Sema::checkWhile(WhileStmt &s, FunctionDecl &fn) {
 void Sema::checkFor(ForStmt &s, FunctionDecl &fn) {
     pushScope();
     if (s.init) checkStmt(*s.init, fn);
+    inLoopHead_ = true;
     if (s.cond) checkExpr(*s.cond);
     if (s.incr) checkExpr(*s.incr);
+    inLoopHead_ = false;
 
     ++loopDepth_;
     checkStmt(*s.body, fn);
@@ -4033,8 +4040,12 @@ TypePtr Sema::checkCall(CallExpr &e) {
         // ── Scoped spawn: guarantees join before scope exit ─────────────────
         if (ident.name == "spawn_scoped") {
             // spawn_scoped(fn, arg) → long long (thread handle)
-            // Like spawn, but Sema registers a deferred join at current scope.
-            // Region isolation: mutable non-static refs are still rejected.
+            // Like spawn, but CodeGen joins the thread where the enclosing
+            // block ends. A loop's condition and increment run once per
+            // iteration with no block of their own to join in.
+            if (inLoopHead_)
+                diag_.error(e.loc, "spawn_scoped can't be used in a loop's condition or increment, where no block "
+                                   "ends to join each thread: start it in the loop's body");
             if (e.args.size() != 2)
                 diag_.error(e.loc, "spawn_scoped expects 2 arguments (function, arg)");
             for (size_t i = 0; i < e.args.size(); ++i) {

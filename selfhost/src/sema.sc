@@ -33,6 +33,7 @@ int g_main_fn = 0;
 
 int g_cur_fn = 0;
 int g_loop_depth = 0;
+int g_loop_head = 0;       // 1 while checking a loop's condition or increment
 int g_cur_ret = 0;
 
 // method table: (struct def, name) → func
