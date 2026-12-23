@@ -1,4 +1,5 @@
 #include "safec/Sema.h"
+#include "safec/ConstEval.h"
 #include <functional>
 #include <map>
 #include "safec/Clone.h"
@@ -460,11 +461,15 @@ Symbol *Sema::lookup(const std::string &name) {
     return nullptr;
 }
 
+static bool isCharLike(const TypePtr &t) {
+    return t && (t->kind == TypeKind::Char || t->kind == TypeKind::Int8 || t->kind == TypeKind::UInt8);
+}
+
 void Sema::define(Symbol sym) {
     sym.scopeDepth = scopeDepth_;
     if (scopes_.empty()) return;
     if (!scopes_.back().define(sym)) {
-        diag_.error({}, "redefinition of '" + sym.name + "'");
+        diag_.error(typeUseLoc_, "redefinition of '" + sym.name + "'");
     }
 }
 
@@ -476,6 +481,19 @@ bool Sema::inUnsafeScope() const {
 TypePtr Sema::lookupType(const std::string &name) const {
     auto it = typeRegistry_.find(name);
     return (it != typeRegistry_.end()) ? it->second : nullptr;
+}
+
+// 'sizeof(x)' parses 'x' as a type name; when it names a variable instead,
+// the operand is that variable's type.
+TypePtr Sema::resolveSizeofOperand(const TypePtr &ty) {
+    TypePtr t = resolveType(ty);
+    if (t && t->kind == TypeKind::Struct) {
+        auto &st = static_cast<StructType &>(*t);
+        if (!st.isDefined && st.typeArgs.empty())
+            if (auto *sym = lookup(st.name))
+                if (sym->kind == SymKind::Variable && sym->type) return sym->type;
+    }
+    return t;
 }
 
 TypePtr Sema::resolveType(TypePtr ty) {
@@ -657,6 +675,236 @@ void Sema::resolveMethodBodyDecls() {
     }
 }
 
+// Why an object of type 't' can't exist ("" when it can): a name that is no
+// type, a struct declared but never defined, or void.
+std::string Sema::whyNotAnObject(const TypePtr &t) const {
+    if (!t) return "";
+    switch (t->kind) {
+    case TypeKind::Void: return "has type 'void'";
+    case TypeKind::Array:    return whyNotAnObject(static_cast<ArrayType &>(*t).element);
+    case TypeKind::Optional: return whyNotAnObject(static_cast<OptionalType &>(*t).inner);
+    case TypeKind::Newtype:  return whyNotAnObject(static_cast<NewtypeType &>(*t).base);
+    case TypeKind::Tuple:
+        for (auto &e : static_cast<TupleType &>(*t).elementTypes)
+            if (auto w = whyNotAnObject(e); !w.empty()) return w;
+        return "";
+    case TypeKind::Struct: {
+        auto &st = static_cast<StructType &>(*t);
+        if (st.isDefined) return "";
+        if (!st.typeArgs.empty()) return "";   // still symbolic: a template's business
+        auto it = typeRegistry_.find(st.name);
+        if (it == typeRegistry_.end()) {
+            if (genericStructTemplates_.count(st.name))
+                return "needs type arguments for '" + st.name + "<...>'";
+            return "has unknown type '" + st.name + "'";
+        }
+        if (it->second.get() == t.get() ||
+            (it->second->kind == TypeKind::Struct && !static_cast<StructType &>(*it->second).isDefined))
+            return "has incomplete type '" + st.name + "' (declared but never defined)";
+        return "";
+    }
+    default: return "";
+    }
+}
+
+// Fields must have object types, and a struct can't contain itself by value:
+// every later step measures and lowers structs recursively.
+void Sema::checkStructLayouts() {
+    std::unordered_map<StructType *, int> state;   // 1: in progress, 2: done
+    std::function<StructType *(const TypePtr &)> byValue = [&](const TypePtr &t) -> StructType * {
+        if (!t) return nullptr;
+        switch (t->kind) {
+        case TypeKind::Array:    return byValue(static_cast<ArrayType &>(*t).element);
+        case TypeKind::Optional: return byValue(static_cast<OptionalType &>(*t).inner);
+        case TypeKind::Newtype:  return byValue(static_cast<NewtypeType &>(*t).base);
+        case TypeKind::Struct:   return static_cast<StructType *>(t.get());
+        default: return nullptr;
+        }
+    };
+    std::function<void(StructType &, const StructDecl *)> visit = [&](StructType &st, const StructDecl *sd) {
+        state[&st] = 1;
+        for (size_t i = 0; i < st.fields.size(); ++i) {
+            auto &f = st.fields[i];
+            SourceLocation loc = sd ? (i < sd->fields.size() && sd->fields[i].loc.line ? sd->fields[i].loc : sd->loc)
+                                    : typeUseLoc_;
+            if (auto why = whyNotAnObject(f.type); !why.empty()) {
+                diag_.error(loc, "field '" + f.name + "' " + why);
+                f.type = makeError();
+                continue;
+            }
+            StructType *in = byValue(f.type);
+            if (!in || state[in] == 2) continue;
+            if (state[in] == 1) {
+                diag_.error(loc, "'" + st.name + "' would contain itself through field '" + f.name +
+                                 "' and have infinite size; use a reference or pointer ('?&" + in->name + "')");
+                f.type = makeError();
+                continue;
+            }
+            visit(*in, structDecls_.count(in->name) ? structDecls_[in->name] : nullptr);
+        }
+        state[&st] = 2;
+    };
+    for (auto &d : tu_.decls) {
+        if (d->kind != DeclKind::Struct) continue;
+        auto &sd = static_cast<StructDecl &>(*d);
+        if (sd.type && sd.type->kind == TypeKind::Struct) structDecls_[sd.name] = &sd;
+    }
+    for (auto &d : tu_.decls) {
+        if (d->kind != DeclKind::Struct) continue;
+        auto &sd = static_cast<StructDecl &>(*d);
+        if (sd.type && sd.type->kind == TypeKind::Struct && !state[static_cast<StructType *>(sd.type.get())])
+            visit(static_cast<StructType &>(*sd.type), &sd);
+    }
+    for (auto &sd : monoStructs_)
+        if (sd->type && sd->type->kind == TypeKind::Struct && !state[static_cast<StructType *>(sd->type.get())]) {
+            if (sd->loc.line) typeUseLoc_ = sd->loc;
+            visit(static_cast<StructType &>(*sd->type), sd.get());
+        }
+}
+
+// Can control reach the end of 's'? Decides whether a function that returns
+// a value may end without one.
+namespace {
+struct EndFlow {
+    struct Target { std::string label; bool broke = false, continued = false, isSwitch = false; };
+    std::vector<Target> targets;
+    std::function<std::optional<int64_t>(const Expr &)> constInt;
+    std::function<bool(const Expr &)> neverReturns;
+    bool sawAsm = false;
+
+    static bool hasLabel(const Stmt &s) {
+        bool found = false;
+        forEachChild(s, [&](const Stmt &c) { found = found || hasLabel(c); });
+        return found || s.kind == StmtKind::Label;
+    }
+    template <typename F> static void forEachChild(const Stmt &s, F f) {
+        switch (s.kind) {
+        case StmtKind::Compound: for (auto &c : static_cast<const CompoundStmt &>(s).body) if (c) f(*c); break;
+        case StmtKind::If: {
+            auto &i = static_cast<const IfStmt &>(s);
+            if (i.then) f(*i.then);
+            if (i.else_) f(*i.else_);
+            break;
+        }
+        case StmtKind::While: case StmtKind::DoWhile:
+            if (static_cast<const WhileStmt &>(s).body) f(*static_cast<const WhileStmt &>(s).body); break;
+        case StmtKind::For: if (static_cast<const ForStmt &>(s).body) f(*static_cast<const ForStmt &>(s).body); break;
+        case StmtKind::Label: if (static_cast<const LabelStmt &>(s).body) f(*static_cast<const LabelStmt &>(s).body); break;
+        case StmtKind::Unsafe: if (static_cast<const UnsafeStmt &>(s).body) f(*static_cast<const UnsafeStmt &>(s).body); break;
+        case StmtKind::Switch:
+            for (auto &c : static_cast<const SwitchStmt &>(s).cases) for (auto &b : c.body) if (b) f(*b);
+            break;
+        default: break;
+        }
+    }
+    template <typename V> bool list(const V &body, bool reach) {
+        for (auto &c : body)
+            if (c && (reach || hasLabel(*c))) reach = falls(*c);
+        return reach;
+    }
+    bool alwaysTrue(const Expr *e) const {
+        if (!e) return true;
+        if (e->kind == ExprKind::BoolLit) return static_cast<const BoolLitExpr &>(*e).value;
+        auto v = constInt(*e);
+        return v && *v;
+    }
+    bool loop(const std::string &label, const Expr *cond, const Stmt *body, bool atEnd) {
+        targets.push_back({label});
+        bool end = body ? falls(*body) : true;
+        Target t = targets.back();
+        targets.pop_back();
+        if (t.broke) return true;
+        if (alwaysTrue(cond)) return false;
+        return !atEnd || end || t.continued;
+    }
+    bool falls(const Stmt &s) {
+        switch (s.kind) {
+        case StmtKind::Return: case StmtKind::Goto: return false;
+        case StmtKind::Break: {
+            auto &l = static_cast<const BreakStmt &>(s).label;
+            for (size_t i = targets.size(); i-- > 0;)
+                if (l.empty() || targets[i].label == l) { targets[i].broke = true; break; }
+            return false;
+        }
+        case StmtKind::Continue: {
+            auto &l = static_cast<const ContinueStmt &>(s).label;
+            for (size_t i = targets.size(); i-- > 0;)
+                if (!targets[i].isSwitch && (l.empty() || targets[i].label == l)) { targets[i].continued = true; break; }
+            return false;
+        }
+        case StmtKind::Compound: return list(static_cast<const CompoundStmt &>(s).body, true);
+        case StmtKind::Unsafe:   return falls(*static_cast<const UnsafeStmt &>(s).body);
+        case StmtKind::Label: {
+            auto &l = static_cast<const LabelStmt &>(s);
+            return !l.body || falls(*l.body);
+        }
+        case StmtKind::If: {
+            auto &i = static_cast<const IfStmt &>(s);
+            bool a = i.then ? falls(*i.then) : true, b = i.else_ ? falls(*i.else_) : true;
+            return a || b;
+        }
+        case StmtKind::IfConst: {
+            auto &i = static_cast<const IfConstStmt &>(s);
+            bool a = i.then ? falls(*i.then) : true, b = i.else_ ? falls(*i.else_) : true;
+            if (i.constResult) return *i.constResult ? a : b;
+            return a && b;   // undecided here: only certain when both do
+        }
+        case StmtKind::While: {
+            auto &w = static_cast<const WhileStmt &>(s);
+            return loop(w.label, w.cond.get(), w.body.get(), false);
+        }
+        case StmtKind::DoWhile: {
+            auto &w = static_cast<const WhileStmt &>(s);
+            return loop(w.label, w.cond.get(), w.body.get(), true);
+        }
+        case StmtKind::For: {
+            auto &f = static_cast<const ForStmt &>(s);
+            return loop(f.label, f.cond.get(), f.body.get(), false);
+        }
+        case StmtKind::Switch: {
+            auto &sw = static_cast<const SwitchStmt &>(s);
+            targets.push_back({""});
+            targets.back().isSwitch = true;
+            bool end = true;
+            for (auto &c : sw.cases) end = list(c.body, true);
+            bool broke = targets.back().broke;
+            targets.pop_back();
+            return broke || end || !sw.exhaustive;
+        }
+        case StmtKind::Match: {
+            auto &m = static_cast<const MatchStmt &>(s);
+            bool end = !m.exhaustive;
+            for (auto &a : m.arms) if (!a.body || falls(*a.body)) end = true;
+            return end;
+        }
+        case StmtKind::Expr: {
+            auto &x = static_cast<const ExprStmt &>(s);
+            return !x.expr || !neverReturns(*x.expr);
+        }
+        case StmtKind::Asm: sawAsm = true; return true;
+        default: return true;
+        }
+    }
+};
+} // namespace
+
+void Sema::checkMissingReturn(FunctionDecl &fn) {
+    if (!fn.body || !fn.returnType || fn.returnType->isVoid() || fn.returnType->isError()) return;
+    if (fn.name == "main" || fn.isNaked || fn.isNoReturn) return;
+    EndFlow flow;
+    flow.constInt = [&](const Expr &e) { return tryConstInt(e); };
+    flow.neverReturns = [&](const Expr &e) {
+        if (e.kind != ExprKind::Call) return false;
+        auto &c = static_cast<const CallExpr &>(e);
+        return c.callee && c.callee->kind == ExprKind::Ident &&
+               calleeNeverReturns(static_cast<const IdentExpr &>(*c.callee).resolvedFn);
+    };
+    // Inline asm may return by itself.
+    if (flow.falls(*fn.body) && !flow.sawAsm)
+        diag_.error(fn.body->endLoc.line ? fn.body->endLoc : fn.loc,
+                    "'" + fn.name + "' can end without returning a '" + fn.returnType->str() + "'");
+}
+
 // ── Pass 1: Collect top-level declarations ─────────────────────────────────────
 bool Sema::run() {
     // Global scope
@@ -665,6 +913,7 @@ bool Sema::run() {
     resolveMethodBodyDecls();
     checkTraitSupertraits();
     completeGenericStructInstances();
+    checkStructLayouts();
     declsCollected_ = true;
     mustDropCache_.clear();
     for (auto &pc : pendingDropConds_) evalDropCond(pc.first, *pc.second, pc.second->loc);
@@ -703,6 +952,7 @@ bool Sema::run() {
 
 void Sema::collectDecls(TranslationUnit &tu) {
     for (auto &d : tu.decls) {
+        if (d->loc.line) typeUseLoc_ = d->loc;
         switch (d->kind) {
         case DeclKind::Function:   collectFunction(static_cast<FunctionDecl &>(*d)); break;
         case DeclKind::Struct:     collectStruct(static_cast<StructDecl &>(*d));     break;
@@ -1080,33 +1330,7 @@ void Sema::collectFunction(FunctionDecl &fn) {
 }
 
 // Helper: estimate byte size of a type (for tagged union payload sizing)
-static int sizeOfType(const TypePtr &ty) {
-    if (!ty) return 0;
-    switch (ty->kind) {
-    case TypeKind::Void:    return 0;
-    case TypeKind::Bool:    return 1;
-    case TypeKind::Char:
-    case TypeKind::Int8:
-    case TypeKind::UInt8:   return 1;
-    case TypeKind::Int16:
-    case TypeKind::UInt16:  return 2;
-    case TypeKind::Int32:
-    case TypeKind::UInt32:
-    case TypeKind::Float32: return 4;
-    case TypeKind::Int64:
-    case TypeKind::UInt64:
-    case TypeKind::Float64: return 8;
-    case TypeKind::Pointer:
-    case TypeKind::Reference: return 8;
-    case TypeKind::Struct: {
-        auto &st = static_cast<const StructType &>(*ty);
-        int total = 0;
-        for (auto &f : st.fields) total += sizeOfType(f.type);
-        return total;
-    }
-    default: return 8;
-    }
-}
+static int sizeOfType(const TypePtr &ty) { return (int)constEvalTypeSize(ty); }
 
 void Sema::collectStruct(StructDecl &sd) {
     // 'generic<T> struct Box { ... }' — a template, not a concrete type.
@@ -1181,6 +1405,9 @@ void Sema::collectStruct(StructDecl &sd) {
         FieldDecl fd;
         fd.name  = f.name;
         fd.type  = resolveType(f.type);
+        for (auto &prev : st->fields)
+            if (!f.isAnonymous && prev.name == f.name)
+                diag_.error(f.loc, "duplicate field '" + f.name + "' in '" + sd.name + "'");
         fd.bitWidth = f.bitWidth;
         fd.isAnonymous = f.isAnonymous;
         fd.isVolatile  = f.isVolatile;
@@ -1229,15 +1456,8 @@ void Sema::collectStruct(StructDecl &sd) {
         }
     }
 
-    // Tagged union: compute max payload size and set tag indices
     if (sd.isUnion) {
         st->isTaggedUnion = true;
-        int maxSz = 0;
-        for (auto &f : st->fields) {
-            int sz = sizeOfType(f.type);
-            if (sz > maxSz) maxSz = sz;
-        }
-        st->maxPayloadSize = maxSz;
     }
 
     // Struct-internal method forward-declarations ('int read(...);' inside
@@ -1601,7 +1821,7 @@ void Sema::collectGlobalVar(GlobalVarDecl &gv) {
         namespaceNames_.insert(gv.namespaceName);
     }
 
-    gv.type = resolveType(gv.type);
+    gv.type = sizeArrayFromInit(resolveType(gv.type), gv.init.get());
 
     // Without a backing VarDecl, checkIdent never sets isLValue for this
     // symbol (see its 'if (sym->varDecl) ... e.isLValue = true' check) —
@@ -1816,16 +2036,27 @@ void Sema::checkFunction(FunctionDecl &fn) {
     if (std::find(checkedFns_.begin(), checkedFns_.end(), &fn) == checkedFns_.end())
         checkedFns_.push_back(&fn);
 
+    if (fn.returnType && !fn.returnType->isVoid())
+        if (auto why = whyNotAnObject(resolveType(fn.returnType)); !why.empty()) {
+            diag_.error(fn.loc, "the result of '" + fn.name + "' " + why);
+            fn.returnType = makeError();
+        }
+
     pushScope();
     // Register parameters
     fn.paramVars.clear();
     for (auto &p : fn.params) {
         p.type = resolveType(p.type);
+        if (auto why = whyNotAnObject(p.type); !why.empty()) {
+            diag_.error(p.loc, "parameter '" + p.name + "' " + why);
+            p.type = makeError();
+        }
         if (p.isVolatile) p.type = withVolatileElements(p.type);
         VarDecl *vd = new VarDecl{};  // leaked intentionally for demo
         vd->name        = p.name;
         vd->type        = p.type;
         vd->isParam     = true;
+        if (p.loc.line) typeUseLoc_ = p.loc;
         vd->isVolatile  = p.isVolatile;
         vd->initialized = true;
         vd->scopeDepth  = scopeDepth_;
@@ -1871,6 +2102,7 @@ void Sema::checkFunction(FunctionDecl &fn) {
     checkGotoJumps(fn);
 
     checkCompound(*fn.body, fn);
+    checkMissingReturn(fn);
 
     checkingPure_ = prevPure;
     functionLabels_.clear();
@@ -1878,10 +2110,12 @@ void Sema::checkFunction(FunctionDecl &fn) {
 }
 
 void Sema::checkGlobalVar(GlobalVarDecl &gv) {
+    if (auto why = whyNotAnObject(gv.type); !why.empty()) {
+        diag_.error(gv.loc, "variable '" + gv.name + "' " + why);
+        gv.type = makeError();
+    }
     if (gv.init) {
-        TypePtr initTy = (gv.init->kind == ExprKind::Compound)
-            ? checkCompoundInit(static_cast<CompoundInitExpr &>(*gv.init), gv.type)
-            : checkExpr(*gv.init);
+        TypePtr initTy = checkInitializer(gv.init, gv.type);
         if (!gv.type->isError() && !initTy->isError()) {
             if (!canImplicitlyConvert(initTy, gv.type) &&
                 !intLiteralFitsType(*gv.init, gv.type) &&
@@ -2078,6 +2312,14 @@ void Sema::checkStmt(Stmt &s, FunctionDecl &fn) {
         // null/none plus some(x) covers a nullable/optional subject completely.
         if ((isNullLike || isOptional) && nullTagsSeen.count(0) && nullTagsSeen.count(1))
             hasWildcard = true;
+        ms.exhaustive = hasWildcard;
+        if (!hasWildcard && (isTaggedUnion || enumSubject)) {
+            std::unordered_set<int64_t> tags;
+            for (auto &arm : ms.arms)
+                for (auto &pat : arm.patterns) if (pat.resolvedTag >= 0) tags.insert(pat.resolvedTag);
+            size_t n = isTaggedUnion ? unionSt->fields.size() : 0;
+            if (isTaggedUnion) ms.exhaustive = tags.size() == n;
+        }
         if (!hasWildcard)
             diag_.warn(ms.loc, "match statement may not be exhaustive (no wildcard arm)");
         break;
@@ -2114,6 +2356,12 @@ void Sema::checkStmt(Stmt &s, FunctionDecl &fn) {
             for (auto &stmt : c.body) checkStmt(*stmt, fn);
             --loopDepth_;
             popScope();
+        }
+        sw.exhaustive = sawDefault;
+        if (!sawDefault && subjectTy && subjectTy->kind == TypeKind::Enum) {
+            sw.exhaustive = true;
+            for (auto &en : static_cast<EnumType &>(*subjectTy).enumerators)
+                if (!seenValues.count(en.second)) sw.exhaustive = false;
         }
         if (!sawDefault)
             diag_.warn(sw.loc, "switch statement may not be exhaustive (no 'default' label)");
@@ -2196,7 +2444,7 @@ std::optional<int64_t> Sema::tryConstInt(const Expr &e) {
     }
     case ExprKind::SizeofType: {
         auto &se = static_cast<const SizeofTypeExpr &>(e);
-        TypePtr t = resolveType(se.ofType);
+        TypePtr t = resolveSizeofOperand(se.ofType);
         if (!t || t->isError() || t->kind == TypeKind::Generic) return std::nullopt;
         return (int64_t)sizeOfType(t);
     }
@@ -2327,6 +2575,10 @@ void Sema::checkReturn(ReturnStmt &s, FunctionDecl &fn) {
 
 void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
     s.declType = resolveType(s.declType);
+    if (auto why = whyNotAnObject(s.declType); !why.empty()) {
+        diag_.error(s.loc, "variable '" + s.name + "' " + why);
+        s.declType = makeError();
+    }
 
     // Variable-length array: 'unsafe { int arr[n]; }' where 'n' isn't a
     // compile-time constant (ConstEvalEngine::resolveArraySizes marked this
@@ -2361,9 +2613,8 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
         TypePtr savedExpectedType = expectedType_;
         if (s.declType && !s.declType->isError()) expectedType_ = s.declType;
         if (s.declType) adoptTupleLiteral(s.init, resolveType(s.declType));
-        initTy = (s.init->kind == ExprKind::Compound)
-            ? checkCompoundInit(static_cast<CompoundInitExpr &>(*s.init), s.declType)
-            : checkExpr(*s.init);
+        s.declType = sizeArrayFromInit(s.declType, s.init.get());
+        initTy = checkInitializer(s.init, s.declType);
         expectedType_ = savedExpectedType;
 
         // Borrow checker: declaring a reference var from address-of ('&region T r = &x')
@@ -2409,6 +2660,10 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
     // Resolve type from initializer if none declared
     if (!s.declType || s.declType->isError()) {
         s.declType = initTy ? initTy : makeError();
+        if (s.declType->isVoid()) {
+            diag_.error(s.loc, "variable '" + s.name + "' has type 'void'");
+            s.declType = makeError();
+        }
     }
     s.resolvedType = s.isVolatile ? withVolatileElements(s.declType) : s.declType;
 
@@ -2519,7 +2774,7 @@ TypePtr Sema::checkExpr(Expr &e) {
     case ExprKind::Assign:    ty = checkAssign(static_cast<AssignExpr &>(e));     break;
     case ExprKind::SizeofType:
         static_cast<SizeofTypeExpr &>(e).ofType =
-            resolveType(static_cast<SizeofTypeExpr &>(e).ofType);
+            resolveSizeofOperand(static_cast<SizeofTypeExpr &>(e).ofType);
         ty = makeInt(64, false);
         break;
     case ExprKind::AlignofType:
@@ -3125,11 +3380,28 @@ TypePtr Sema::checkDeref(UnaryExpr &e) {
     return makeError();
 }
 
+// '/ 0', '% 0' and shifts by a negative or too large constant.
+void Sema::checkConstOperand(BinaryOp op, const TypePtr &lhsTy, const Expr &rhs) {
+    bool div = op == BinaryOp::Div || op == BinaryOp::Mod;
+    bool shift = op == BinaryOp::Shl || op == BinaryOp::Shr;
+    if ((!div && !shift) || !lhsTy || !lhsTy->isInteger() || !rhs.type || !rhs.type->isInteger()) return;
+    auto v = tryConstInt(rhs);
+    if (!v) return;
+    if (div && *v == 0) diag_.error(rhs.loc, "division by zero");
+    if (shift && lhsTy->kind <= TypeKind::UInt64) {
+        int bits = static_cast<const PrimType &>(*lhsTy).bitWidth();
+        if (*v < 0 || *v >= bits)
+            diag_.error(rhs.loc, "shift by " + std::to_string(*v) + " is out of range for '" + lhsTy->str() +
+                                 "' (" + std::to_string(bits) + " bits)");
+    }
+}
+
 TypePtr Sema::checkBinary(BinaryExpr &e) {
     TypePtr lhsTy = checkExpr(*e.left);
     TypePtr rhsTy = checkExpr(*e.right);
 
     if (lhsTy->isError() || rhsTy->isError()) return makeError();
+    checkConstOperand(e.op, lhsTy, *e.right);
 
     // Check for struct operator overloads (M1)
     if (lhsTy->kind == TypeKind::Struct) {
@@ -3289,6 +3561,12 @@ TypePtr Sema::checkTupleLit(TupleLitExpr &e) {
 // comma operator: rewrite the parenthesized comma chain in place. Arity must
 // match; otherwise it's left alone (and type-checks as a comma expression).
 void Sema::adoptTupleLiteral(ExprPtr &e, const TypePtr &expected) {
+    // 'T* p = 0;': C's null pointer constant.
+    if (e && expected && expected->kind == TypeKind::Pointer && e->kind == ExprKind::IntLit &&
+        static_cast<IntLitExpr &>(*e).value == 0) {
+        e = std::make_unique<NullLitExpr>(e->loc);
+        return;
+    }
     if (!e || !expected || expected->kind != TypeKind::Tuple) return;
     if (e->kind != ExprKind::Binary) return;
     auto &be = static_cast<BinaryExpr &>(*e);
@@ -3441,6 +3719,65 @@ TypePtr Sema::checkGenericSelection(GenericSelectionExpr &e) {
     return selectedTy;
 }
 
+// 'T a[] = ...': the size comes from the initializer.
+TypePtr Sema::sizeArrayFromInit(const TypePtr &ty, const Expr *init) {
+    if (!ty || !init || ty->kind != TypeKind::Array) return ty;
+    auto &at = static_cast<ArrayType &>(*ty);
+    if (at.size != -1 || at.sizeExpr) return ty;
+    int64_t n = -1;
+    if (init->kind == ExprKind::StringLit && isCharLike(at.element)) {
+        n = (int64_t)static_cast<const StringLitExpr &>(*init).value.size() + 1;
+    } else if (init->kind == ExprKind::Compound) {
+        auto &ci = static_cast<const CompoundInitExpr &>(*init);
+        if (ci.inits.size() == 1 && ci.inits[0]->kind == ExprKind::StringLit && isCharLike(at.element))
+            return sizeArrayFromInit(ty, ci.inits[0].get());
+        int64_t next = 0;
+        n = 0;
+        for (size_t i = 0; i < ci.inits.size(); ++i) {
+            if (i < ci.designatedIndices.size() && ci.designatedIndices[i] >= 0) next = ci.designatedIndices[i];
+            n = std::max(n, ++next);
+        }
+    }
+    return n > 0 ? makeArray(at.element, n) : ty;
+}
+
+// Checks 'init' as the initializer of an object (or element) of type 'to'.
+TypePtr Sema::checkInitializer(ExprPtr &init, const TypePtr &to) {
+    adoptTupleLiteral(init, to);
+    if (to && to->kind == TypeKind::Array) {
+        // 'char s[N] = "text"' copies the characters: same as listing them.
+        auto &at = static_cast<ArrayType &>(*to);
+        if (init->kind == ExprKind::Compound && isCharLike(at.element)) {
+            auto &ci = static_cast<CompoundInitExpr &>(*init);   // char s[] = {"text"}
+            if (ci.inits.size() == 1 && ci.inits[0]->kind == ExprKind::StringLit) {
+                ExprPtr inner = std::move(ci.inits[0]);
+                init = std::move(inner);
+            }
+        }
+        if (init->kind == ExprKind::StringLit && isCharLike(at.element) && at.size >= 0) {
+            const std::string text = static_cast<StringLitExpr &>(*init).value;
+            auto loc = init->loc;
+            if ((int64_t)text.size() > at.size) {
+                diag_.error(loc, "string literal of " + std::to_string(text.size()) +
+                                 " characters doesn't fit in '" + to->str() + "'");
+                init->type = to;
+                return to;
+            }
+            std::vector<ExprPtr> chars;
+            for (size_t i = 0; i <= text.size() && (int64_t)i < at.size; ++i) {
+                char c = i < text.size() ? text[i] : '\0';
+                if (at.element->kind == TypeKind::Char) chars.push_back(std::make_unique<CharLitExpr>(c, loc));
+                else chars.push_back(std::make_unique<IntLitExpr>(
+                    at.element->kind == TypeKind::UInt8 ? (int64_t)(unsigned char)c : (int64_t)(signed char)c, loc));
+            }
+            init = std::make_unique<CompoundInitExpr>(std::move(chars), loc);
+        }
+    }
+    if (init->kind == ExprKind::Compound)
+        return checkCompoundInit(static_cast<CompoundInitExpr &>(*init), to);
+    return checkExpr(*init);
+}
+
 TypePtr Sema::checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy) {
     bool hasDesignators = !e.designatedFields.empty();
     e.resolvedSlots.assign(e.inits.size(), 0);
@@ -3474,6 +3811,22 @@ TypePtr Sema::checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy) {
     }
     if (targetTy && targetTy->kind == TypeKind::Struct) {
         auto &st = static_cast<StructType &>(*targetTy);
+        if (st.isTaggedUnion) {
+            // '{0}' is all zeros; anything else must say which variant it is.
+            bool zero = e.inits.empty() ||
+                        (e.inits.size() == 1 && !(hasDesignators && !e.designatedFields[0].empty()) &&
+                         e.inits[0]->kind == ExprKind::IntLit &&
+                         static_cast<IntLitExpr &>(*e.inits[0]).value == 0);
+            if (!zero)
+                diag_.error(e.loc, "a union can't be initialized with braces: write '" + st.name +
+                                   "." + (st.fields.empty() ? "variant" : st.fields[0].name) + "(value)'");
+            e.inits.clear();
+            e.designatedFields.clear();
+            e.designatedIndices.clear();
+            e.resolvedSlots.clear();
+            e.type = targetTy;
+            return targetTy;
+        }
         int64_t nextSlot = 0;
         for (size_t i = 0; i < e.inits.size(); ++i) {
             int64_t slot = nextSlot;
@@ -3501,13 +3854,13 @@ TypePtr Sema::checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy) {
             e.resolvedSlots[i] = slot;
             nextSlot = slot + 1;
 
-            TypePtr initTy = checkExpr(*e.inits[i]);
             if (slot < 0 || slot >= (int64_t)st.fields.size()) {
-                if (!hasDesignators)
-                    diag_.error(e.loc, "too many initializers for struct '" + st.name + "'");
+                checkExpr(*e.inits[i]);
+                diag_.error(e.loc, "too many initializers for struct '" + st.name + "'");
                 continue;
             }
             const TypePtr &fieldTy = st.fields[slot].type;
+            TypePtr initTy = checkInitializer(e.inits[i], fieldTy);
             if (fieldTy) initTy = coerceGenericFnValue(*e.inits[i], initTy, fieldTy);
             if (fieldTy && !initTy->isError() && !fieldTy->isError() &&
                 !canImplicitlyConvert(initTy, fieldTy) &&
@@ -3538,7 +3891,7 @@ TypePtr Sema::checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy) {
             nextSlot = slot + 1;
             if (slot > maxSlot) maxSlot = slot;
 
-            TypePtr initTy = checkExpr(*e.inits[i]);
+            TypePtr initTy = checkInitializer(e.inits[i], at.element);
             if (at.element && !initTy->isError() && !at.element->isError() &&
                 !canImplicitlyConvert(initTy, at.element) &&
                 !intLiteralFitsType(*e.inits[i], at.element) &&
@@ -4492,12 +4845,11 @@ TypePtr Sema::checkSubscript(SubscriptExpr &e) {
     if (baseTy->kind == TypeKind::Array) {
         auto &at = static_cast<ArrayType &>(*baseTy);
         // Static bounds check: constant index + known array size
-        if (!inUnsafeScope() && at.size > 0 &&
-            e.index && e.index->kind == ExprKind::IntLit) {
-            auto *lit = static_cast<IntLitExpr *>(e.index.get());
-            if (lit->value < 0 || lit->value >= at.size) {
+        if (!inUnsafeScope() && at.size > 0 && e.index) {
+            auto idx = tryConstInt(*e.index);
+            if (idx && (*idx < 0 || *idx >= at.size)) {
                 diag_.error(e.loc,
-                    "array index " + std::to_string(lit->value) +
+                    "array index " + std::to_string(*idx) +
                     " out of bounds for array of size " + std::to_string(at.size));
             }
         }
@@ -4831,6 +5183,9 @@ TypePtr Sema::checkAssign(AssignExpr &e) {
 
     // Check const assignment
     checkWritable(*e.lhs, e.loc, "assign to");
+    if (e.op == AssignOp::DivAssign) checkConstOperand(BinaryOp::Div, lhsTy, *e.rhs);
+    if (e.op == AssignOp::ModAssign) checkConstOperand(BinaryOp::Mod, lhsTy, *e.rhs);
+    if (e.op == AssignOp::ShlAssign || e.op == AssignOp::ShrAssign) checkConstOperand(BinaryOp::Shl, lhsTy, *e.rhs);
 
     // Region escape: RHS &stack/&arena can't be assigned to variable with wider
     // scope. This also has to cover assignment through struct fields
@@ -4855,7 +5210,18 @@ TypePtr Sema::checkAssign(AssignExpr &e) {
             break;
         }
         if (rt.region == Region::Stack && (baseVd || callRoot)) {
-            if (callRoot || baseVd->scopeDepth < scopeDepth_) {
+            // How deep the referenced storage can be declared: '&x' is x's
+            // block, a reference variable never holds anything shorter-lived
+            // than itself, and any other value could be from this block.
+            int depth = scopeDepth_;
+            Expr *src = e.rhs.get();
+            if (src->kind == ExprKind::AddrOf) src = static_cast<UnaryExpr &>(*src).operand.get();
+            while (src->kind == ExprKind::Member || src->kind == ExprKind::Arrow)
+                src = static_cast<MemberExpr &>(*src).base.get();
+            if (src->kind == ExprKind::Ident)
+                if (auto *vd = static_cast<IdentExpr &>(*src).resolved) depth = vd->scopeDepth;
+            bool raw = inUnsafeScope() && lhsTy && lhsTy->kind == TypeKind::Pointer;
+            if (!raw && (callRoot || baseVd->scopeDepth < depth)) {
                 diag_.error(e.loc,
                     "cannot assign '&stack " + rt.base->str() +
                     "' to variable in outer scope: reference would escape");
@@ -5605,6 +5971,13 @@ bool Sema::canImplicitlyConvert(const TypePtr &from, const TypePtr &to) const {
         };
         if (is8(fp.base) && is8(tr.base)) return true;
         return false;
+    }
+    // &T → T* inside 'unsafe', where raw pointers are used anyway: C's
+    // 'p = &x;' needs no cast there.
+    if (from->kind == TypeKind::Reference && to->kind == TypeKind::Pointer && inUnsafeScope()) {
+        auto &fr = static_cast<const ReferenceType &>(*from);
+        auto &tp = static_cast<const PointerType &>(*to);
+        if (typeEqual(fr.base, tp.base) || tp.base->isVoid()) return true;
     }
     // T → ?T (implicit "always present" wrap) and null → ?T (the empty
     // case) — mirrors &T → ?&T being implicit above: a function declared

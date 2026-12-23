@@ -3928,4 +3928,6 @@ void Sema::checkMemoryFlow() {
     d.run();
 }
 
+bool calleeNeverReturns(const FunctionDecl *fd) { return isNoReturnCallee(fd); }
+
 } // namespace safec

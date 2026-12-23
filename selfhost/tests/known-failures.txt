@@ -32,3 +32,19 @@ ctests/threads/mutex.sc
 # scc.wasm (the playground path) compiles one source: a test #including a
 # header of its own (inc/uses_math.h) can't find it
 ctests/cheaders/repeat_include.sc wasm
+
+# C declarator lists, 'enum' constant expressions, unsized and nested
+# initializers, 'char s[] = "..."' (SUBSET.md, "Not supported")
+corpus/globals.sc
+corpus/strings.sc
+ctests/c_superset/declarations.sc
+ctests/c_superset/locals.sc
+ctests/literals/dot_digit.sc
+# checks scc doesn't have yet (SUBSET.md, "Not supported")
+ctests/checks/constants_err.sc
+ctests/checks/literals_err.sc
+ctests/checks/missing_return_err.sc
+ctests/consts/const_writes_err.sc
+ctests/lifetimes/container_slices_err.sc
+ctests/lifetimes/slice_escape_err.sc
+ctests/regions/cast_region_err.sc

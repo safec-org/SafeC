@@ -71,6 +71,10 @@ struct ConstValue {
 //   - Recursion depth:   kMaxRecursion  = 256
 //   - Loop iterations:   kLoopLimit     = 1,000,000
 //   - Instruction budget:kInstrBudget   = 10,000,000 per top-level evaluation
+// Size and alignment of a type as CodeGen lays it out.
+uint64_t constEvalTypeSize(const TypePtr &ty);
+uint64_t constEvalTypeAlign(const TypePtr &ty);
+
 class ConstEvalEngine {
 public:
     ConstEvalEngine(TranslationUnit &tu, DiagEngine &diag);

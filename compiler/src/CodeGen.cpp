@@ -1,4 +1,5 @@
 #include "safec/CodeGen.h"
+#include "safec/ConstEval.h"
 #include "safec/AbiLowering.h"
 #include <cstdint>
 #include "llvm/IR/IntrinsicsARM.h"
@@ -384,11 +385,20 @@ llvm::StructType *CodeGen::lowerStructType(const StructType &st) {
     // Fill in fields
     if (st.isDefined) {
         if (st.isTaggedUnion) {
-            // Tagged union layout: { i32 tag, [maxPayloadSize x i8] payload }
-            int payloadSize = st.maxPayloadSize > 0 ? st.maxPayloadSize : 8;
+            // Tagged union layout: { i32 tag, payload }. The payload is an
+            // array of the widest element the variants' alignment allows, so
+            // it is as large and as aligned as the largest variant.
+            uint64_t size = 0, align = 1;
+            for (auto &f : st.fields) {
+                size  = std::max(size, constEvalTypeSize(f.type));
+                align = std::max(align, constEvalTypeAlign(f.type));
+            }
+            auto *i8 = llvm::Type::getInt8Ty(ctx_);
+            llvm::Type *unit = align <= 8 ? (llvm::Type *)llvm::Type::getIntNTy(ctx_, (unsigned)align * 8)
+                                          : (llvm::Type *)llvm::FixedVectorType::get(i8, (unsigned)align);
             std::vector<llvm::Type *> body = {
                 llvm::Type::getInt32Ty(ctx_),
-                llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), payloadSize)
+                llvm::ArrayType::get(unit, (size + align - 1) / align)
             };
             llvmSt->setBody(body, false);
         } else {
@@ -982,8 +992,23 @@ void CodeGen::genFunctionBody(FunctionDecl &fn, llvm::Function *llvmFn) {
 // GLOBAL VARIABLES
 // ─────────────────────────────────────────────────────────────────────────────
 
+// The field a struct initializer's slot (its position in the declaration)
+// names; bit-fields share an LLVM field, so the two indices can differ.
+static const FieldDecl *structInitField(const CompoundInitExpr &ci, int64_t slot) {
+    if (!ci.type || ci.type->kind != TypeKind::Struct) return nullptr;
+    auto &st = static_cast<const StructType &>(*ci.type);
+    return slot >= 0 && slot < (int64_t)st.fields.size() ? &st.fields[(size_t)slot] : nullptr;
+}
+
 llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
     switch (e.kind) {
+    case ExprKind::StringLit:
+        if (!expectedTy->isPointerTy()) return nullptr;
+        return llvm::dyn_cast<llvm::Constant>(genStringLit(static_cast<StringLitExpr &>(e)));
+    case ExprKind::CharLit:
+        return expectedTy->isIntegerTy()
+            ? llvm::ConstantInt::get(expectedTy, (uint64_t)(int64_t)static_cast<CharLitExpr &>(e).value, true)
+            : nullptr;
     case ExprKind::IntLit: {
         int64_t v = static_cast<IntLitExpr &>(e).value;
         if (expectedTy->isIntegerTy())      return llvm::ConstantInt::get(expectedTy, (uint64_t)v, true);
@@ -1006,6 +1031,15 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
             : nullptr;
     case ExprKind::Unary: {
         auto &ue = static_cast<UnaryExpr &>(e);
+        if (ue.op == UnaryOp::Not || ue.op == UnaryOp::BitNot) {
+            if (!expectedTy->isIntegerTy()) return nullptr;
+            auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                evalConstInit(*ue.operand, llvm::Type::getInt64Ty(ctx_)));
+            if (!ci) return nullptr;
+            int64_t v = ci->getSExtValue();
+            v = ue.op == UnaryOp::Not ? (v == 0) : ~v;
+            return llvm::ConstantInt::get(expectedTy, (uint64_t)v, true);
+        }
         if (ue.op != UnaryOp::Neg) return nullptr;
         auto *inner = evalConstInit(*ue.operand, expectedTy);
         if (!inner) return nullptr;
@@ -1022,6 +1056,24 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
         // common case of same-width integer arithmetic in an initializer;
         // not a general constexpr interpreter.
         auto &be = static_cast<BinaryExpr &>(e);
+        if (expectedTy->isFloatingPointTy()) {
+            if (e.type && e.type->isInteger()) {   // 'double d = 7 / 2;' divides ints
+                auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                    evalConstInit(e, llvm::Type::getInt64Ty(ctx_)));
+                return ci ? llvm::ConstantFP::get(expectedTy, (double)ci->getSExtValue()) : nullptr;
+            }
+            auto *fl = llvm::dyn_cast_or_null<llvm::ConstantFP>(evalConstInit(*be.left, expectedTy));
+            auto *fr = llvm::dyn_cast_or_null<llvm::ConstantFP>(evalConstInit(*be.right, expectedTy));
+            if (!fl || !fr) return nullptr;
+            double a = fl->getValueAPF().convertToDouble(), b = fr->getValueAPF().convertToDouble();
+            switch (be.op) {
+            case BinaryOp::Add: return llvm::ConstantFP::get(expectedTy, a + b);
+            case BinaryOp::Sub: return llvm::ConstantFP::get(expectedTy, a - b);
+            case BinaryOp::Mul: return llvm::ConstantFP::get(expectedTy, a * b);
+            case BinaryOp::Div: return llvm::ConstantFP::get(expectedTy, a / b);
+            default: return nullptr;
+            }
+        }
         auto *lhs = evalConstInit(*be.left, expectedTy);
         auto *rhs = evalConstInit(*be.right, expectedTy);
         auto *lci = lhs ? llvm::dyn_cast<llvm::ConstantInt>(lhs) : nullptr;
@@ -1068,12 +1120,53 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
         // Reference to another global (e.g. a static array's address) — under
         // opaque pointers the global's own address already *is* "pointer to
         // its first element", so no GEP is needed for array decay here.
-        auto it = globals_.find(static_cast<IdentExpr &>(e).name);
-        if (it == globals_.end()) return nullptr;
+        auto &name = static_cast<IdentExpr &>(e).name;
+        auto it = globals_.find(name);
+        if (it == globals_.end()) {   // a function: 'handlers[] = { on_a, on_b }'
+            auto *fn = mod_->getFunction(name);
+            return fn && expectedTy->isPointerTy() ? fn : nullptr;
+        }
         auto *c = llvm::dyn_cast<llvm::Constant>(it->second);
         if (!c) return nullptr;
+        // An enumerator (or another constant) read by value.
+        if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(c);
+            gv && gv->isConstant() && gv->hasInitializer() && !expectedTy->isPointerTy()) {
+            if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer())) {
+                bool sgn = !(e.type && e.type->isInteger() && e.type->kind <= TypeKind::UInt64) ||
+                           static_cast<PrimType &>(*e.type).isSigned();
+                auto v = sgn ? ci->getValue().sextOrTrunc(64) : ci->getValue().zextOrTrunc(64);
+                if (expectedTy->isIntegerTy())
+                    return llvm::ConstantInt::get(ctx_, v.sextOrTrunc(expectedTy->getIntegerBitWidth()));
+                if (expectedTy->isFloatingPointTy())
+                    return llvm::ConstantFP::get(expectedTy, sgn ? (double)v.getSExtValue() : (double)v.getZExtValue());
+            }
+            return gv->getInitializer()->getType() == expectedTy ? gv->getInitializer() : nullptr;
+        }
         if (expectedTy->isPointerTy() && c->getType()->isPointerTy()) return c;
         return (c->getType() == expectedTy) ? c : nullptr;
+    }
+    case ExprKind::AddrOf: {
+        // '&global', '&table[2]'
+        if (!expectedTy->isPointerTy()) return nullptr;
+        auto &op = *static_cast<UnaryExpr &>(e).operand;
+        if (op.kind == ExprKind::Ident) {
+            auto it = globals_.find(static_cast<IdentExpr &>(op).name);
+            if (it != globals_.end()) return llvm::dyn_cast<llvm::Constant>(it->second);
+            return mod_->getFunction(static_cast<IdentExpr &>(op).name);
+        }
+        if (op.kind == ExprKind::Subscript) {
+            auto &se = static_cast<SubscriptExpr &>(op);
+            if (se.base->kind != ExprKind::Ident || !se.base->type || se.base->type->kind != TypeKind::Array)
+                return nullptr;
+            auto it = globals_.find(static_cast<IdentExpr &>(*se.base).name);
+            auto *g = it == globals_.end() ? nullptr : llvm::dyn_cast<llvm::GlobalVariable>(it->second);
+            auto *i64 = llvm::Type::getInt64Ty(ctx_);
+            auto *idx = llvm::dyn_cast_or_null<llvm::ConstantInt>(evalConstInit(*se.index, i64));
+            if (!g || !idx || !g->getValueType()->isArrayTy()) return nullptr;
+            llvm::Constant *ids[] = {llvm::ConstantInt::get(i64, 0), idx};
+            return llvm::ConstantExpr::getInBoundsGetElementPtr(g->getValueType(), g, ids);
+        }
+        return nullptr;
     }
     case ExprKind::Compound: {
         // Designated initializers ('{.field = v}' / '{[i] = v}') resolve to
@@ -1102,10 +1195,21 @@ llvm::Constant *CodeGen::evalConstInit(Expr &e, llvm::Type *expectedTy) {
             std::vector<llvm::Constant *> fields(st->getNumElements(), nullptr);
             for (size_t i = 0; i < ci.inits.size(); ++i) {
                 int64_t slot = ci.resolvedSlots.empty() ? (int64_t)i : ci.resolvedSlots[i];
-                if (slot < 0 || slot >= (int64_t)st->getNumElements()) return nullptr;
-                auto *c = evalConstInit(*ci.inits[i], st->getElementType((unsigned)slot));
+                const FieldDecl *fd = structInitField(ci, slot);
+                unsigned idx = fd ? (unsigned)fd->index : (unsigned)slot;
+                if (idx >= st->getNumElements()) return nullptr;
+                auto *c = evalConstInit(*ci.inits[i], st->getElementType(idx));
                 if (!c) return nullptr;
-                fields[(size_t)slot] = c;
+                if (fd && fd->bitWidth >= 0) {   // OR into the shared unit
+                    auto *v = llvm::dyn_cast<llvm::ConstantInt>(c);
+                    if (!v) return nullptr;
+                    unsigned w = v->getBitWidth();
+                    llvm::APInt bits = v->getValue() & llvm::APInt::getLowBitsSet(w, fd->bitWidth);
+                    bits <<= fd->bitOffset;
+                    if (auto *prev = llvm::dyn_cast_or_null<llvm::ConstantInt>(fields[idx])) bits |= prev->getValue();
+                    c = llvm::ConstantInt::get(ctx_, bits);
+                }
+                fields[idx] = c;
             }
             for (unsigned i = 0; i < st->getNumElements(); ++i)
                 if (!fields[i]) fields[i] = llvm::Constant::getNullValue(st->getElementType(i));
@@ -1511,14 +1615,9 @@ void CodeGen::collectGotoLabels(Stmt &s, FnEnv &env) {
     }
 }
 
-void CodeGen::genCompound(CompoundStmt &s, FnEnv &env) {
-    // A declaration in this block shadows an outer one of the same name
-    // only until the block ends: restore the outer bindings on exit
-    // (otherwise '{ int r = 1; } r = r + 1;' after the block would update
-    // the inner 'r').
-    auto outerLocals = env.locals;
-    for (size_t si = 0; si < s.body.size(); ++si) {
-        auto &stmt = s.body[si];
+void CodeGen::genStmtList(std::vector<StmtPtr> &body, FnEnv &env) {
+    for (size_t si = 0; si < body.size(); ++si) {
+        auto &stmt = body[si];
         // Once a statement has terminated the current block (return, or an
         // if/else where both arms already return, etc.), any further
         // statements in this compound are unreachable dead code. Emitting IR
@@ -1533,13 +1632,22 @@ void CodeGen::genCompound(CompoundStmt &s, FnEnv &env) {
             // The statements before that label are emitted too (dead, but
             // their declarations stay bound for what follows).
             bool labelAhead = false;
-            for (size_t k = si; k < s.body.size() && !labelAhead; ++k)
-                labelAhead = s.body[k] && stmtHasGotoLabel(*s.body[k]);
+            for (size_t k = si; k < body.size() && !labelAhead; ++k)
+                labelAhead = body[k] && stmtHasGotoLabel(*body[k]);
             if (!labelAhead) break;
             builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "post.term", env.fn));
         }
         genStmt(*stmt, env);
     }
+}
+
+void CodeGen::genCompound(CompoundStmt &s, FnEnv &env) {
+    // A declaration in this block shadows an outer one of the same name
+    // only until the block ends: restore the outer bindings on exit
+    // (otherwise '{ int r = 1; } r = r + 1;' after the block would update
+    // the inner 'r').
+    auto outerLocals = env.locals;
+    genStmtList(s.body, env);
     env.locals = std::move(outerLocals);
 }
 
@@ -1676,7 +1784,7 @@ void CodeGen::genSwitch(SwitchStmt &s, FnEnv &env) {
     env.pushLoop(exitBB, env.continueBB(), "");
     for (size_t i = 0; i < s.cases.size(); ++i) {
         builder_.SetInsertPoint(blocks[i]);
-        for (auto &stmt : s.cases[i].body) genStmt(*stmt, env);
+        genStmtList(s.cases[i].body, env);
         if (!isTerminated(builder_.GetInsertBlock())) {
             auto *fallTo = (i + 1 < blocks.size()) ? blocks[i + 1] : exitBB;
             builder_.CreateBr(fallTo);
@@ -2572,6 +2680,9 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
             return vecVal;
         }
         if (ty->isStructTy() || ty->isArrayTy()) {
+            // A long constant list ('char s[] = "..."') is one constant.
+            if (ty->isArrayTy() && ci.inits.size() > 8)
+                if (auto *c = evalConstInit(ci, ty)) return c;
             auto *alloca = createEntryAlloca(env, ty, "compound.init");
             // Zero-init first: designators can skip slots, and a shorter
             // initializer list than the aggregate's size is valid C
@@ -2581,6 +2692,8 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
             for (size_t i = 0; i < ci.inits.size(); ++i) {
                 int64_t slot = ci.resolvedSlots.empty() ? (int64_t)i : ci.resolvedSlots[i];
                 auto *val = genExpr(*ci.inits[i], env);
+                const FieldDecl *fd = ty->isStructTy() ? structInitField(ci, slot) : nullptr;
+                if (fd) slot = fd->index;
                 llvm::Value *gep = ty->isStructTy()
                     ? builder_.CreateStructGEP(ty, alloca, (unsigned)slot)
                     : builder_.CreateGEP(ty, alloca,
@@ -2589,6 +2702,12 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
                 auto *slotTy = ty->isStructTy() ? ty->getStructElementType((unsigned)slot)
                                                  : llvm::cast<llvm::ArrayType>(ty)->getElementType();
                 val = coerceScalar(val, slotTy, ci.inits[i]->type);
+                if (fd && fd->bitWidth >= 0) {   // OR into the shared (zeroed) unit
+                    unsigned w = slotTy->getIntegerBitWidth();
+                    val = builder_.CreateAnd(val, llvm::ConstantInt::get(ctx_, llvm::APInt::getLowBitsSet(w, fd->bitWidth)));
+                    val = builder_.CreateShl(val, fd->bitOffset);
+                    val = builder_.CreateOr(builder_.CreateLoad(slotTy, gep, "bf.unit"), val);
+                }
                 builder_.CreateStore(val, gep);
             }
             return builder_.CreateLoad(ty, alloca, "compound");

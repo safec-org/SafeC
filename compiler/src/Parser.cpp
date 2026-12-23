@@ -275,7 +275,11 @@ TypePtr Parser::parseReferenceType(bool nullable, bool leadingConst, bool leadin
 // qualifiers are taken here in any order; 'volatile' among them is reported
 // through baseVolatile_ for the caller's parseTypeDeclarator to apply.
 TypePtr Parser::parseBaseType() {
-    bool vol = false;
+    if (forcedBase_) {   // 'struct S { ... } x;': the type was just parsed
+        baseVolatile_ = baseTrailingConst_ = false;
+        return std::move(forcedBase_);
+    }
+    bool vol = false, trailingConst = false;
     while (true) {
         if (cur().is(TK::KW_volatile)) { consume(); vol = true; continue; }
         if (cur().is(TK::KW_const) || cur().is(TK::KW_restrict)) { consume(); continue; }
@@ -288,8 +292,10 @@ TypePtr Parser::parseBaseType() {
     // 'int volatile *p' / 'unsigned int const volatile x'
     while (cur().is(TK::KW_volatile) || cur().is(TK::KW_const)) {
         if (cur().is(TK::KW_volatile)) vol = true;
+        else trailingConst = true;
         consume();
     }
+    baseTrailingConst_ = trailingConst;
     baseVolatile_ = vol;
     return t;
 }
@@ -313,10 +319,33 @@ TypePtr Parser::parseBaseTypeImpl() {
     // it (e.g. std/atomic.sc calling into <stdatomic.h>) just needs it to
     // parse as a no-op, matching const/restrict above.
     if (cur().is(TK::Ident) && cur().text == "_Atomic") { consume(); }
-    if (cur().is(TK::KW_unsigned)) { consume(); isUnsigned = true; hasSign = true; }
-    else if (cur().is(TK::KW_signed)) { consume(); hasSign = true; }
-
     auto loc = cur().loc;
+    // C lets the specifiers of an integer type come in any order, with 'int'
+    // optional: 'unsigned', 'long int', 'short unsigned int', ...
+    if (cur().is(TK::KW_unsigned) || cur().is(TK::KW_signed) || cur().is(TK::KW_short) ||
+        cur().is(TK::KW_long) || cur().is(TK::KW_int) || cur().is(TK::KW_char)) {
+        int longs = 0;
+        bool isShort = false, isChar = false, isInt = false, more = true;
+        while (more) {
+            switch (cur().kind) {
+            case TK::KW_unsigned: more = !hasSign; if (more) hasSign = isUnsigned = true; break;
+            case TK::KW_signed:   more = !hasSign; if (more) hasSign = true; break;
+            case TK::KW_short:    more = !isShort && !longs && !isChar; if (more) isShort = true; break;
+            case TK::KW_long:     more = longs < 2 && !isShort && !isChar; if (more) ++longs; break;
+            case TK::KW_int:      more = !isInt && !isChar; if (more) isInt = true; break;
+            case TK::KW_char:     more = !isChar && !isInt && !isShort && !longs; if (more) isChar = true; break;
+            default:              more = false; break;
+            }
+            if (more) consume();
+        }
+        if (longs == 1 && !hasSign && !isInt && cur().is(TK::KW_double)) {
+            diag_.error(loc, "'long double' is not supported; use 'double'");
+            consume();
+            return makeFloat(64);
+        }
+        if (isChar)  return isUnsigned ? makeInt(8, false) : makeChar();
+        return makeInt(isShort ? 16 : longs ? 64 : 32, !isUnsigned);
+    }
 
     // vec<T, N> — fixed-width SIMD vector type (see std::simd). Contextual,
     // like 'align(N)' elsewhere: 'vec' isn't a reserved keyword (a plain
@@ -339,14 +368,6 @@ TypePtr Parser::parseBaseTypeImpl() {
     switch (cur().kind) {
     case TK::KW_void:   consume(); return makeVoid();
     case TK::KW_bool:   consume(); return makeBool();
-    case TK::KW_char:   consume(); return isUnsigned ? makeInt(8, false) : makeChar();
-    case TK::KW_short:  consume(); return makeInt(16, !isUnsigned);
-    case TK::KW_int:    consume(); return makeInt(32, !isUnsigned);
-    case TK::KW_long: {
-        consume();
-        if (cur().is(TK::KW_long)) consume(); // long long
-        return makeInt(64, !isUnsigned);
-    }
     case TK::KW_float:  consume(); return makeFloat(32);
     case TK::KW_double: consume(); return makeFloat(64);
     case TK::KW_struct:
@@ -392,6 +413,14 @@ TypePtr Parser::parseBaseTypeImpl() {
     }
     case TK::KW_enum: {
         consume();
+        // Inline body: 'typedef enum { A, B } T;', 'enum { N = 4 } x;'.
+        if (cur().is(TK::LBrace) ||
+            (cur().is(TK::Ident) && (peek().is(TK::LBrace) || peek().is(TK::Colon)))) {
+            auto ed = parseEnumDecl(/*consumeTrailingSemicolon=*/false);
+            std::string bodyName = ed->name;
+            pendingAnonStructs_.push_back(std::move(ed));
+            return std::make_shared<EnumType>(bodyName);
+        }
         std::string name = cur().text;
         if (!cur().is(TK::Ident)) {
             diag_.error(cur().loc, "expected enum name");
@@ -478,6 +507,27 @@ TypePtr Parser::parseBaseTypeImpl() {
 
 // Parse a complete type including reference, pointer, array declarators
 TypePtr Parser::parseType() {
+    declBase_ = nullptr;
+    typeTrailingConst_ = false;
+    TypePtr t = parseTypeImpl();
+    // Everything but a plain 'T *...' shares its whole type ('&stack int a, b').
+    if (!lastWasPointer_ || !declBase_) { declBase_ = t; declBaseVolatile_ = typeVolatile_; }
+    lastWasPointer_ = false;
+    return t;
+}
+
+TypePtr Parser::parseNextDeclaratorType() {
+    // 'int *p, q, **r;': each declarator brings its own '*'s.
+    TypePtr base = declBase_;
+    bool vol = declBaseVolatile_;
+    TypePtr t = parseTypeDeclarator(base, vol);
+    declBase_ = base;
+    declBaseVolatile_ = vol;
+    return t;
+}
+
+TypePtr Parser::parseTypeImpl() {
+    lastWasPointer_ = false;
     // 'const' written before the reference sigil, e.g. 'const &stack T'
     // (equivalent to '&stack const T').
     if (cur().is(TK::KW_const) && (peek().is(TK::Amp) || peek().is(TK::QuestionAmp))) {
@@ -553,7 +603,15 @@ TypePtr Parser::parseType() {
     TypePtr base = parseBaseType();
 
     // Pointer / array suffixes
-    return parseTypeDeclarator(std::move(base), baseVolatile_);
+    TypePtr plain = base;
+    bool plainVolatile = baseVolatile_, trailingConst = baseTrailingConst_;
+    bool pointer = cur().is(TK::Star);
+    TypePtr full = parseTypeDeclarator(std::move(base), baseVolatile_);
+    declBase_ = plain;
+    declBaseVolatile_ = plainVolatile;
+    lastWasPointer_ = pointer;
+    typeTrailingConst_ = trailingConst;
+    return full;
 }
 
 // Parses a small constant integer expression: literals combined with the
@@ -638,7 +696,15 @@ TypePtr Parser::parseArrayDeclaratorSuffix(TypePtr base) {
         consume();
         int64_t sz = -1;
         Expr *sizeExpr = nullptr;
-        if (!cur().is(TK::RBracket)) sz = parseArraySize(&sizeExpr);
+        if (!cur().is(TK::RBracket)) {
+            auto loc = cur().loc;
+            bool had = diag_.hasErrors();
+            sz = parseArraySize(&sizeExpr);
+            if (!sizeExpr && sz < 0) {
+                if (had == diag_.hasErrors()) diag_.error(loc, "array size must not be negative");
+                sz = 1;
+            }
+        }
         expect(TK::RBracket, "expected ']'");
         dims.emplace_back(sz, sizeExpr);
     }
@@ -745,6 +811,9 @@ bool Parser::tryParseCStyleFuncPtrDeclarator(TypePtr retType, std::string &outNa
     if (!nameIsIdentShaped) { pos_ = savedPos; diag_.discardSince(diagMark); return false; }
     std::string name = cur().text;
     consume();
+    // 'int (*table[4])(int)': an array of function pointers
+    TypePtr slot = makeVoid();   // stands for the function pointer
+    TypePtr dims = cur().is(TK::LBracket) ? parseArrayDeclaratorSuffix(slot) : slot;
     if (!cur().is(TK::RParen)) { pos_ = savedPos; diag_.discardSince(diagMark); return false; }
     consume(); // ')'
     if (!cur().is(TK::LParen)) { pos_ = savedPos; diag_.discardSince(diagMark); return false; }
@@ -766,6 +835,13 @@ bool Parser::tryParseCStyleFuncPtrDeclarator(TypePtr retType, std::string &outNa
     outName = std::move(name);
     outType = makeReference(makeFunction(std::move(retType), std::move(params), variadic),
                              Region::Static, /*nullable=*/false, /*mut=*/false);
+    if (dims->kind == TypeKind::Array) {
+        Type *inner = dims.get();
+        while (static_cast<ArrayType *>(inner)->element->kind == TypeKind::Array)
+            inner = static_cast<ArrayType *>(inner)->element.get();
+        static_cast<ArrayType *>(inner)->element = outType;
+        outType = dims;
+    }
     return true;
 }
 
@@ -899,7 +975,14 @@ std::unique_ptr<TranslationUnit> Parser::parseTranslationUnit() {
     auto tu = std::make_unique<TranslationUnit>();
     while (!atEnd()) {
         auto decl = parseTopLevelDecl();
+        // Bodies written inside the declaration ('struct { union { ... }; }',
+        // 'typedef struct { ... } T;') come before it, so its types resolve,
+        // and after the declarations they name in turn.
+        for (auto &sd : pendingAnonStructs_) tu->decls.push_back(std::move(sd));
+        pendingAnonStructs_.clear();
         if (decl) tu->decls.push_back(std::move(decl));
+        for (auto &d : extraDecls_) tu->decls.push_back(std::move(d));
+        extraDecls_.clear();
         // Flush right here rather than once at EOF: collectDecls()/checkDecl()
         // process tu->decls in a single forward pass (Sema.cpp), so a
         // 'namespace std { typedef ...; }' block's contents must land at the
@@ -913,13 +996,6 @@ std::unique_ptr<TranslationUnit> Parser::parseTranslationUnit() {
             pendingNamespaceDecls_.clear();
         }
     }
-    // Anonymous inline struct/union StructDecls must be visible to Sema
-    // before the fields that reference them (so resolveType() finds the
-    // synthesized name already registered) — prepend rather than append.
-    tu->decls.insert(tu->decls.begin(),
-        std::make_move_iterator(pendingAnonStructs_.begin()),
-        std::make_move_iterator(pendingAnonStructs_.end()));
-    pendingAnonStructs_.clear();
     tu->arraySizeExprs = std::move(pendingArraySizeExprs_);
     return tu;
 }
@@ -947,14 +1023,21 @@ void Parser::parseNamespaceDecl() {
 
     while (!atEnd() && !cur().is(TK::RBrace)) {
         auto decl = parseTopLevelDecl();
-        if (!decl) continue;
-        if (decl->docNamespace.empty()) decl->docNamespace = qualified;
-        if (decl->kind == DeclKind::Function) {
-            static_cast<FunctionDecl &>(*decl).namespaceName = qualified;
-        } else if (decl->kind == DeclKind::GlobalVar) {
-            static_cast<GlobalVarDecl &>(*decl).namespaceName = qualified;
+        std::vector<DeclPtr> all;
+        for (auto &sd : pendingAnonStructs_) all.push_back(std::move(sd));
+        pendingAnonStructs_.clear();
+        if (decl) all.push_back(std::move(decl));
+        for (auto &d : extraDecls_) all.push_back(std::move(d));
+        extraDecls_.clear();
+        for (auto &d : all) {
+            if (d->docNamespace.empty()) d->docNamespace = qualified;
+            if (d->kind == DeclKind::Function) {
+                static_cast<FunctionDecl &>(*d).namespaceName = qualified;
+            } else if (d->kind == DeclKind::GlobalVar) {
+                static_cast<GlobalVarDecl &>(*d).namespaceName = qualified;
+            }
+            pendingNamespaceDecls_.push_back(std::move(d));
         }
-        pendingNamespaceDecls_.push_back(std::move(decl));
     }
     expect(TK::RBrace, "expected '}' to close namespace");
     match(TK::Semicolon); // tolerate an optional trailing ';'
@@ -990,7 +1073,7 @@ DeclPtr Parser::parseTopLevelDecl() {
         }
         // Is this a standalone struct decl or a function returning struct?
         if (peek().is(TK::LBrace) || (cur().is(TK::Ident) && peek().is(TK::LBrace))) {
-            auto sd = parseStructDecl(isUnion);
+            auto sd = parseStructDecl(isUnion, /*consumeTrailingSemicolon=*/false);
             if (isPacked && sd && sd->kind == DeclKind::Struct)
                 static_cast<StructDecl&>(*sd).isPacked = true;
             // Trailing '} __attribute__((packed));' — suffix-position attrs
@@ -999,7 +1082,23 @@ DeclPtr Parser::parseTopLevelDecl() {
                 sd && sd->kind == DeclKind::Struct) {
                 static_cast<StructDecl&>(*sd).isPacked = true;
             }
+            // 'struct S { ... } x, *p;'
+            if (sd && startsDeclarator()) {
+                if (sd->name.empty()) sd->name = "__anon_struct_" + std::to_string(anonStructCounter_++);
+                forcedBase_ = std::make_shared<StructType>(sd->name, isUnion);
+                pendingAnonStructs_.push_back(std::move(sd));
+                return parseFunctionOrGlobalVar(false, false, false, false, false, {});
+            }
+            match(TK::Semicolon);
             return sd;
+        }
+        // 'struct T;' — a forward declaration
+        if (cur().is(TK::Ident) && peek().is(TK::Semicolon)) {
+            auto loc = cur().loc;
+            std::string name = cur().text;
+            consume(); consume();
+            typeNames_.insert(name);
+            return std::make_unique<TypeAliasDecl>(name, std::make_shared<StructType>(name, isUnion), loc);
         }
         // Otherwise it's a function/var decl starting with struct T
         // Back up one and let the general path handle it
@@ -1009,9 +1108,16 @@ DeclPtr Parser::parseTopLevelDecl() {
     // enum (with optional underlying type: enum Foo : uint8 { ... })
     if (cur().is(TK::KW_enum)) {
         consume();
-        if (cur().is(TK::Ident) &&
-            (peek().is(TK::LBrace) || peek().is(TK::Colon))) {
-            return parseEnumDecl();
+        if (cur().is(TK::LBrace) ||
+            (cur().is(TK::Ident) && (peek().is(TK::LBrace) || peek().is(TK::Colon)))) {
+            auto ed = parseEnumDecl(/*consumeTrailingSemicolon=*/false);
+            if (startsDeclarator()) {
+                forcedBase_ = std::make_shared<EnumType>(ed->name);
+                pendingAnonStructs_.push_back(std::move(ed));
+                return parseFunctionOrGlobalVar(false, false, false, false, false, {});
+            }
+            match(TK::Semicolon);
+            return ed;
         }
         --pos_;
     }
@@ -1191,9 +1297,10 @@ DeclPtr Parser::parseTopLevelDecl() {
         fn.callingConv = callingConv;
         applyWasmAttrs(fn, gnuAttrs);
     }
-    // Propagate volatile/atomic/thread_local/section to GlobalVarDecl
-    if (decl && decl->kind == DeclKind::GlobalVar) {
-        auto &gv = static_cast<GlobalVarDecl&>(*decl);
+    // Propagate volatile/atomic/thread_local/section to every GlobalVarDecl
+    auto applyToGlobal = [&](Decl &d) {
+        if (d.kind != DeclKind::GlobalVar) return;
+        auto &gv = static_cast<GlobalVarDecl&>(d);
         // A leading 'volatile' modifier was consumed above, before the
         // type: it qualifies the base type, so 'volatile int *p' marks the
         // pointee (not the pointer variable) volatile, as in C.
@@ -1206,7 +1313,9 @@ DeclPtr Parser::parseTopLevelDecl() {
         gv.sectionName   = gv.sectionName.empty() ? sectionName : gv.sectionName;
         gv.alignment     = gv.alignment > 0 ? gv.alignment : alignment;
         gv.isConstinit   = isConstinit;
-    }
+    };
+    if (decl) applyToGlobal(*decl);
+    for (auto &d : extraDecls_) applyToGlobal(*d);
     return decl;
 }
 
@@ -1228,6 +1337,9 @@ DeclPtr Parser::parseFunctionOrGlobalVar(bool isConst, bool isConsteval,
     TypePtr retType = parseType();
     if (!retType) return nullptr;
     bool objectVolatile = typeVolatile_;
+    if (typeTrailingConst_) isConst = true;   // 'int const x'
+    TypePtr declBase = declBase_;             // for 'T a, *b;'
+    bool declBaseVolatile = declBaseVolatile_;
 
     // C-style function-pointer variable: 'RetType (*name)(Params);' (e.g.
     // 'void (*on_tick)(int);') — a variable of function-pointer-reference
@@ -1328,6 +1440,33 @@ DeclPtr Parser::parseFunctionOrGlobalVar(bool isConst, bool isConsteval,
     if (match(TK::Eq)) {
         gv->init = parseAssignExpr();
     }
+    // 'int a = 1, *p, c[3];'
+    while (match(TK::Comma)) {
+        declBase_ = declBase;
+        declBaseVolatile_ = declBaseVolatile;
+        auto l = cur().loc;
+        TypePtr t = parseNextDeclaratorType();
+        bool vol = typeVolatile_;
+        std::string n;
+        if (!tryParseCStyleFuncPtrDeclarator(t, n, t)) {
+            n = cur().text;
+            if (!cur().is(TK::Ident)) {
+                diag_.error(cur().loc, "expected variable name");
+                break;
+            }
+            l = cur().loc;
+            consume();
+            t = parseArrayDeclaratorSuffix(std::move(t));
+        }
+        auto next = std::make_unique<GlobalVarDecl>(std::move(n), l);
+        next->type       = std::move(t);
+        next->isVolatile = vol;
+        next->isConst    = isConst && leadingConstMakesObjectConst(next->type);
+        next->isStatic   = isStatic;
+        next->isExtern   = isExtern;
+        if (match(TK::Eq)) next->init = parseAssignExpr();
+        extraDecls_.push_back(std::move(next));
+    }
     expect(TK::Semicolon);
     return gv;
 }
@@ -1355,6 +1494,7 @@ std::unique_ptr<FunctionDecl> Parser::parseFunctionDecl(
     while (!atEnd() && !cur().is(TK::RParen)) {
         if (cur().is(TK::DotDotDot)) { consume(); fn->isVariadic = true; break; }
         ParamDecl p;
+        match(TK::KW_register);
         p.loc  = cur().loc;
         p.type = parseType();
         p.isVolatile = typeVolatile_;
@@ -1479,6 +1619,8 @@ std::unique_ptr<StructDecl> Parser::parseStructDecl(bool isUnion, bool consumeTr
         TypePtr maybeType = parseType();
         if (isWordKeyword(cur()) && peek().is(TK::LParen)) toks_[pos_].kind = TK::Ident;   // 'new', 'join', ... as method names
         bool fieldVolatile = typeVolatile_;
+        TypePtr declBase = declBase_;
+        bool declBaseVolatile = declBaseVolatile_;
         bool isMethodDecl = false;
         std::string memberName;
 
@@ -1627,8 +1769,36 @@ std::unique_ptr<StructDecl> Parser::parseStructDecl(bool isUnion, bool consumeTr
                 // Optional array size(s)
                 fd.type = parseArrayDeclaratorSuffix(std::move(fd.type));
             }
-            expect(TK::Semicolon, "expected ';' after struct field");
             sd->fields.push_back(std::move(fd));
+            // 'int x, *y, z[2];'
+            while (match(TK::Comma)) {
+                declBase_ = declBase;
+                declBaseVolatile_ = declBaseVolatile;
+                FieldDecl nf;
+                nf.loc   = cur().loc;
+                nf.index = fieldIdx++;
+                nf.type  = parseNextDeclaratorType();
+                nf.isVolatile = typeVolatile_;
+                if (!tryParseCStyleFuncPtrDeclarator(nf.type, nf.name, nf.type)) {
+                    nf.name = cur().text;
+                    if (!cur().is(TK::Ident)) {
+                        diag_.error(cur().loc, "expected field name");
+                        break;
+                    }
+                    consume();
+                    if (match(TK::Colon)) {
+                        nf.bitWidth = static_cast<int>(parseArraySizeConst());
+                        if (nf.bitWidth < 0) {
+                            diag_.error(cur().loc, "bitfield width must be a non-negative constant");
+                            nf.bitWidth = 0;
+                        }
+                    } else {
+                        nf.type = parseArrayDeclaratorSuffix(std::move(nf.type));
+                    }
+                }
+                sd->fields.push_back(std::move(nf));
+            }
+            expect(TK::Semicolon, "expected ';' after struct field");
         }
 
         // Guarantee forward progress: if a malformed member produced only
@@ -1698,10 +1868,108 @@ std::unique_ptr<TraitDecl> Parser::parseTraitDecl() {
     return td;
 }
 
-std::unique_ptr<EnumDecl> Parser::parseEnumDecl() {
+// The value of an integer constant expression made of literals, enumerators
+// declared so far, 'sizeof' a basic type and the usual operators.
+std::optional<int64_t> Parser::foldIntConstant(const Expr &e) const {
+    auto wrap = [](uint64_t v) { return std::optional<int64_t>((int64_t)v); };
+    switch (e.kind) {
+    case ExprKind::IntLit:  return static_cast<const IntLitExpr &>(e).value;
+    case ExprKind::CharLit: return static_cast<const CharLitExpr &>(e).value;
+    case ExprKind::BoolLit: return static_cast<const BoolLitExpr &>(e).value ? 1 : 0;
+    case ExprKind::Ident: {
+        auto it = enumConsts_.find(static_cast<const IdentExpr &>(e).name);
+        if (it == enumConsts_.end()) return std::nullopt;
+        return it->second;
+    }
+    case ExprKind::Unary: {
+        auto &u = static_cast<const UnaryExpr &>(e);
+        auto v = foldIntConstant(*u.operand);
+        if (!v) return std::nullopt;
+        switch (u.op) {
+        case UnaryOp::Neg:    return wrap(0 - (uint64_t)*v);
+        case UnaryOp::BitNot: return ~*v;
+        case UnaryOp::Not:    return *v ? 0 : 1;
+        default:              return std::nullopt;
+        }
+    }
+    case ExprKind::Ternary: {
+        auto &t = static_cast<const TernaryExpr &>(e);
+        auto c = foldIntConstant(*t.cond);
+        if (!c) return std::nullopt;
+        return foldIntConstant(*c ? *t.then : *t.else_);
+    }
+    case ExprKind::SizeofType: {
+        auto &so = static_cast<const SizeofTypeExpr &>(e);
+        if (!so.ofType) return std::nullopt;
+        if (so.ofType->kind == TypeKind::Pointer) return 8;
+        if (so.ofType->isInteger() || so.ofType->isFloat() || so.ofType->kind == TypeKind::Bool)
+            return std::max<int64_t>(1, static_cast<const PrimType &>(*so.ofType).bitWidth() / 8);
+        return std::nullopt;
+    }
+    case ExprKind::Cast: {
+        auto &c = static_cast<const CastExpr &>(e);
+        if (!c.targetType || !c.targetType->isInteger()) return std::nullopt;
+        auto v = foldIntConstant(*c.operand);
+        if (!v || c.targetType->kind > TypeKind::UInt64) return std::nullopt;
+        auto &pt = static_cast<const PrimType &>(*c.targetType);
+        int w = pt.bitWidth();
+        if (w >= 64) return v;
+        uint64_t m = (uint64_t)*v & ((1ull << w) - 1);
+        if (pt.isSigned() && (m >> (w - 1))) m |= ~((1ull << w) - 1);
+        return (int64_t)m;
+    }
+    case ExprKind::Binary: {
+        auto &b = static_cast<const BinaryExpr &>(e);
+        auto lv = foldIntConstant(*b.left), rv = foldIntConstant(*b.right);
+        if (!lv || !rv) return std::nullopt;
+        int64_t l = *lv, r = *rv;
+        uint64_t ul = (uint64_t)l, ur = (uint64_t)r;
+        switch (b.op) {
+        case BinaryOp::Add:    return wrap(ul + ur);
+        case BinaryOp::Sub:    return wrap(ul - ur);
+        case BinaryOp::Mul:    return wrap(ul * ur);
+        case BinaryOp::Div:    if (!r || (l == INT64_MIN && r == -1)) return std::nullopt; return l / r;
+        case BinaryOp::Mod:    if (!r || (l == INT64_MIN && r == -1)) return std::nullopt; return l % r;
+        case BinaryOp::BitAnd: return l & r;
+        case BinaryOp::BitOr:  return l | r;
+        case BinaryOp::BitXor: return l ^ r;
+        case BinaryOp::Shl:    if (r < 0 || r > 63) return std::nullopt; return wrap(ul << r);
+        case BinaryOp::Shr:    if (r < 0 || r > 63) return std::nullopt; return l >> r;
+        case BinaryOp::Eq:     return l == r;
+        case BinaryOp::NEq:    return l != r;
+        case BinaryOp::Lt:     return l < r;
+        case BinaryOp::Gt:     return l > r;
+        case BinaryOp::LEq:    return l <= r;
+        case BinaryOp::GEq:    return l >= r;
+        case BinaryOp::LogAnd: return l && r;
+        case BinaryOp::LogOr:  return l || r;
+        default:               return std::nullopt;
+        }
+    }
+    default: return std::nullopt;
+    }
+}
+
+int64_t Parser::parseIntConstant(const std::string &what) {
+    auto loc = cur().loc;
+    ExprPtr e = parseTernaryExpr();
+    if (auto v = e ? foldIntConstant(*e) : std::nullopt) return *v;
+    diag_.error(loc, what + " needs an integer constant expression");
+    return 0;
+}
+
+// After '}' of a struct/enum body: does a declarator follow ('} x;', '} *p, y[2]')?
+bool Parser::startsDeclarator() const {
+    if (cur().is(TK::Star)) return true;
+    return cur().is(TK::Ident) &&
+           (peek().is(TK::Semicolon) || peek().is(TK::Comma) || peek().is(TK::Eq) || peek().is(TK::LBracket));
+}
+
+std::unique_ptr<EnumDecl> Parser::parseEnumDecl(bool consumeTrailingSemicolon) {
     auto loc = cur().loc;
     std::string name;
     if (cur().is(TK::Ident)) { name = cur().text; consume(); typeNames_.insert(name); }
+    else name = "__anon_enum_" + std::to_string(anonStructCounter_++);
 
     auto ed = std::make_unique<EnumDecl>(std::move(name), loc);
     // Parse optional underlying type: enum Foo : uint8 { ... }
@@ -1719,22 +1987,16 @@ std::unique_ptr<EnumDecl> Parser::parseEnumDecl() {
         auto eLoc = cur().loc;
         consume();
         std::optional<int64_t> val;
-        if (match(TK::Eq)) {
-            if (cur().is(TK::IntLit)) {
-                val = cur().intVal; nextVal = cur().intVal + 1; consume();
-            } else {
-                diag_.error(cur().loc, "expected integer value in enum");
-                consume();
-            }
-        } else {
-            val = nextVal++;
-        }
+        if (match(TK::Eq)) nextVal = parseIntConstant("enumerator '" + eName + "'");
+        val = nextVal;
+        nextVal = (int64_t)((uint64_t)nextVal + 1);
+        enumConsts_[eName] = *val;
         ed->enumerators.push_back({std::move(eName), val});
         ed->enumeratorLocs.push_back(eLoc);
         if (!match(TK::Comma)) break;
     }
     expect(TK::RBrace, "expected '}' closing enum");
-    match(TK::Semicolon);
+    if (consumeTrailingSemicolon) match(TK::Semicolon);
     return ed;
 }
 
@@ -1772,27 +2034,49 @@ DeclPtr Parser::parseTypedef() {
     auto loc = cur().loc;
     consume(); // eat 'typedef'
     TypePtr t = parseType();
-    bool aliasVolatile = typeVolatile_;
-    // 'typedef RetType (*Name)(Params);' — C-style function-pointer typedef
-    // (e.g. 'typedef void (*Callback)(int);'), the classic form real C code
-    // uses instead of SafeC's native 'typedef fn RetType(Params) Name;'.
-    std::string name;
-    if (tryParseCStyleFuncPtrDeclarator(t, name, t)) {
-        // t reassigned to the &static fn(...) reference type; name filled.
-    } else {
-        name = cur().text;
-        if (!cur().is(TK::Ident)) {
-            diag_.error(cur().loc, "expected typedef name");
-        } else consume();
+    TypePtr declBase = declBase_;
+    bool declBaseVolatile = declBaseVolatile_;
+    DeclPtr first;
+    // 'typedef struct { ... } T, *PT;' declares one alias per declarator.
+    for (bool more = true; more; more = match(TK::Comma)) {
+        if (first) {
+            declBase_ = declBase;
+            declBaseVolatile_ = declBaseVolatile;
+            t = parseNextDeclaratorType();
+        }
+        bool aliasVolatile = typeVolatile_;
+        // 'typedef RetType (*Name)(Params);' — C-style function-pointer typedef
+        // (e.g. 'typedef void (*Callback)(int);'), the classic form real C code
+        // uses instead of SafeC's native 'typedef fn RetType(Params) Name;'.
+        std::string name;
+        if (!tryParseCStyleFuncPtrDeclarator(t, name, t)) {
+            name = cur().text;
+            if (!cur().is(TK::Ident)) {
+                diag_.error(cur().loc, "expected typedef name");
+            } else consume();
+            // 'typedef struct { ... } T;': the struct has no other name, so
+            // messages call it T.
+            if (!first && !cur().is(TK::LBracket) && !pendingAnonStructs_.empty()) {
+                auto &body = *pendingAnonStructs_.back();
+                std::string *tn = t->kind == TypeKind::Struct ? &static_cast<StructType &>(*t).name
+                                : t->kind == TypeKind::Enum   ? &static_cast<EnumType &>(*t).name : nullptr;
+                if (tn && *tn == body.name && body.name.rfind("__anon_", 0) == 0)
+                    body.name = *tn = name;
+            }
+            t = parseArrayDeclaratorSuffix(std::move(t));
+        }
+        typeNames_.insert(name);
+        // 'typedef volatile unsigned int reg_t;' — the qualifier lives on the
+        // declared object, not on any type node, so the alias name itself is
+        // remembered and re-applied wherever it's used as a base type.
+        if (aliasVolatile) volatileTypedefs_.insert(name);
+        else volatileTypedefs_.erase(name);
+        auto d = std::make_unique<TypeAliasDecl>(std::move(name), std::move(t), loc);
+        if (first) extraDecls_.push_back(std::move(d));
+        else first = std::move(d);
     }
     expect(TK::Semicolon);
-    typeNames_.insert(name);
-    // 'typedef volatile unsigned int reg_t;' — the qualifier lives on the
-    // declared object, not on any type node, so the alias name itself is
-    // remembered and re-applied wherever it's used as a base type.
-    if (aliasVolatile) volatileTypedefs_.insert(name);
-    else volatileTypedefs_.erase(name);
-    return std::make_unique<TypeAliasDecl>(std::move(name), std::move(t), loc);
+    return first;
 }
 
 DeclPtr Parser::parseStaticAssertDecl() {
@@ -1868,6 +2152,16 @@ StmtPtr Parser::parseStmt() {
     }
     case TK::KW_unsafe:        return parseUnsafeStmt();
     case TK::KW_static_assert: return parseStaticAssertStmt();
+    case TK::KW_typedef: {
+        // The alias is visible from here to the end of the file.
+        if (auto d = parseTypedef()) pendingAnonStructs_.push_back(std::move(d));
+        for (auto &d : extraDecls_) pendingAnonStructs_.push_back(std::move(d));
+        extraDecls_.clear();
+        return std::make_unique<ExprStmt>(nullptr, loc);
+    }
+    case TK::KW_register:   // a hint C compilers ignore too
+        consume();
+        return parseStmt();
     case TK::KW_asm:           return parseAsmStmt();
     case TK::KW_const: {
         // 'const &R T x' is a reference to const T: parseType takes the
@@ -1886,11 +2180,15 @@ StmtPtr Parser::parseStmt() {
         // whether a '*' declarator follows.
         size_t savedPos = pos_;
         size_t diagMark = diag_.checkpoint();
+        size_t bodies = pendingAnonStructs_.size();
         TypePtr peeked = parseType();
+        pendingAnonStructs_.resize(bodies);
         pos_ = savedPos;
         diag_.discardSince(diagMark);
-        bool variableIsConst = !(peeked && peeked->kind == TypeKind::Pointer);
-        return parseVarDeclStmt(variableIsConst, false);
+        // A list ('const char *p, c;') settles it per declarator, in
+        // parseVarDeclStmt.
+        bool variableIsConst = !(peeked && peeked->kind == TypeKind::Pointer) || declBase_ != peeked;
+        return parseVarDeclStmt(variableIsConst, match(TK::KW_static));
     }
     case TK::KW_volatile:
         // Left for parseType: 'volatile int x' makes x volatile, while
@@ -2019,7 +2317,8 @@ StmtPtr Parser::parseForStmt() {
     // init
     StmtPtr init;
     if (!cur().is(TK::Semicolon)) {
-        if (looksLikeVarDeclStart()) init = parseVarDeclStmt(false, false);
+        if (cur().is(TK::KW_const) || cur().is(TK::KW_volatile) || cur().is(TK::KW_register)) init = parseStmt();
+        else if (looksLikeVarDeclStart()) init = parseVarDeclStmt(false, false);
         else init = parseExprStmt();
     } else {
         expect(TK::Semicolon);
@@ -2138,9 +2437,14 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
         return autoVs;
     }
 
-    TypePtr baseTy = parseType();
+    TypePtr ty = parseType();
     bool objectVolatile = typeVolatile_;
-    TypePtr ty = baseTy;
+    if (typeTrailingConst_) isConst = true;   // 'int const x'
+    TypePtr declBase = declBase_;
+    bool declBaseVolatile = declBaseVolatile_;
+    // 'struct S { ... };' / 'enum { ... };' inside a function: no variable
+    if (!pendingAnonStructs_.empty() && match(TK::Semicolon))
+        return std::make_unique<ExprStmt>(nullptr, loc);
     // C-style function-pointer local: 'RetType (*name)(Params);'
     std::string name;
     if (!tryParseCStyleFuncPtrDeclarator(ty, name, ty)) {
@@ -2170,22 +2474,25 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
         return mkDecl(std::move(name), std::move(ty), std::move(init), loc);
     }
 
-    // C-style 'T a, b = 1, c[3];' — every subsequent declarator shares
-    // 'baseTy' (the type as written before the first declarator's own
-    // pointer/array suffixes — so 'int* a, b;' makes both 'a' and 'b'
-    // pointers, not just 'a' as real C's declarator-grammar would have it;
-    // documented scope cut, not an oversight, since re-deriving a
-    // "pointer-ness stripped" base type per declarator is a wart even C
-    // style guides steer away from relying on).
+    // C-style 'T a, *b = 0, c[3];': the base type is shared, each declarator
+    // has its own '*'s and array sizes ('int* a, b;' makes b an int).
     std::vector<StmtPtr> decls;
     decls.push_back(mkDecl(std::move(name), std::move(ty), std::move(init), loc));
     while (match(TK::Comma)) {
         auto declLoc = cur().loc;
-        std::string n = cur().text;
-        if (!cur().is(TK::Ident)) {
-            diag_.error(cur().loc, "expected variable name");
-        } else consume();
-        TypePtr t = parseArrayDeclaratorSuffix(baseTy);
+        declBase_ = declBase;
+        declBaseVolatile_ = declBaseVolatile;
+        TypePtr t = parseNextDeclaratorType();
+        objectVolatile = typeVolatile_;
+        std::string n;
+        if (!tryParseCStyleFuncPtrDeclarator(t, n, t)) {
+            declLoc = cur().loc;
+            n = cur().text;
+            if (!cur().is(TK::Ident)) {
+                diag_.error(cur().loc, "expected variable name");
+            } else consume();
+            t = parseArrayDeclaratorSuffix(std::move(t));
+        }
         ExprPtr i;
         if (match(TK::Eq)) i = parseAssignExpr();
         decls.push_back(mkDecl(std::move(n), std::move(t), std::move(i), declLoc));
@@ -2389,20 +2696,7 @@ StmtPtr Parser::parseMatchStmt() {
 // char constant — see SwitchCase's header comment in AST.h for why this
 // is deliberately narrower than a general constant-expression.
 int64_t Parser::parseSwitchCaseValue() {
-    bool neg = false;
-    if (cur().is(TK::Minus)) { neg = true; consume(); }
-    if (cur().is(TK::IntLit)) {
-        int64_t v = cur().intVal;
-        consume();
-        return neg ? -v : v;
-    }
-    if (cur().is(TK::CharLit)) {
-        int64_t v = (unsigned char)cur().text[0];
-        consume();
-        return neg ? -v : v;
-    }
-    diag_.error(cur().loc, "expected integer or char literal in case label");
-    return 0;
+    return parseIntConstant("a case label");
 }
 
 // C-style switch statement:
@@ -2850,6 +3144,7 @@ ExprPtr Parser::parseCastExpr() {
         diag_.setSilent(true); // speculative — don't surface errors unless we commit
         consume(); // '('
         // Try to parse type
+        size_t bodies = pendingAnonStructs_.size();
         TypePtr t = parseType();
         // Committing needs both a matching ')' AND a token after it that
         // could plausibly start the cast's operand — otherwise a bare
@@ -2867,6 +3162,7 @@ ExprPtr Parser::parseCastExpr() {
         // Not a cast — restore both the token position and any diagnostics
         // emitted while speculatively parsing a type that didn't pan out.
         pos_ = saved;
+        pendingAnonStructs_.resize(bodies);
         diag_.discardSince(diagMark);
     }
     // A prefix operator applied to another prefix operator's operand

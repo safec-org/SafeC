@@ -16,6 +16,8 @@ namespace safec {
 // ── Symbol kinds ──────────────────────────────────────────────────────────────
 enum class SymKind { Variable, Function, Type, Region, Enum };
 
+bool calleeNeverReturns(const FunctionDecl *fd);   // MemoryFlow.cpp
+
 struct Symbol {
     SymKind      kind;
     std::string  name;
@@ -167,6 +169,14 @@ private:
     // the target isn't a struct or array — e.g. type is still being
     // inferred from the initializer.
     TypePtr checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy);
+    std::string whyNotAnObject(const TypePtr &t) const;
+    void checkStructLayouts();
+    void checkMissingReturn(FunctionDecl &fn);
+    void checkConstOperand(BinaryOp op, const TypePtr &lhsTy, const Expr &rhs);
+    std::unordered_map<std::string, StructDecl *> structDecls_;   // for field locations
+    TypePtr resolveSizeofOperand(const TypePtr &ty);
+    TypePtr checkInitializer(ExprPtr &init, const TypePtr &to);
+    TypePtr sizeArrayFromInit(const TypePtr &ty, const Expr *init);
 
     // ── Heap/arena lifetime analysis ─────────────────────────────────────────
     // Use-after-free, double-free and use-after-arena-reset/free_to checking

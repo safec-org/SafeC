@@ -42,7 +42,7 @@ void scalePoint(&heap Point p, int factor) {
 }
 
 // Immutable static reference — pointer to read-only data
-void printMsg(&static char msg) {
+void printMsg(&static const char msg) {
     printf("%s\n", msg);
 }
 

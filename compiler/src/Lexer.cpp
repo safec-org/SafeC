@@ -206,6 +206,20 @@ Token Lexer::lexNumber() {
         s += advance(); s += advance(); // "0x"
         isHex = true;
         while (!atEnd() && std::isxdigit(peek())) s += advance();
+        // C99 hex float: 0x1.8p3 (the exponent is required)
+        size_t k = 0;
+        if (peek() == '.') { ++k; while (std::isxdigit(peek(k))) ++k; }
+        if (peek(k) == 'p' || peek(k) == 'P') {
+            size_t d = k + 1;
+            if (peek(d) == '+' || peek(d) == '-') ++d;
+            if (std::isdigit(peek(d))) {
+                isFloat = true;
+                while (k-- > 0) s += advance();
+                s += advance();                                   // 'p'
+                if (peek() == '+' || peek() == '-') s += advance();
+                while (!atEnd() && std::isdigit(peek())) s += advance();
+            }
+        }
     } else if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
         s += advance(); s += advance(); // "0b"
         isBinary = true;
@@ -215,8 +229,10 @@ Token Lexer::lexNumber() {
         isOctal = true;
         while (!atEnd() && peek() >= '0' && peek() <= '7') s += advance();
     } else {
+        // 't.1.0' is two tuple accesses, not 't' and '1.0'
+        bool tupleIndex = pos_ >= 2 && src_[pos_ - 1] == '.' && afterOperand(2);
         while (!atEnd() && std::isdigit(peek())) s += advance();
-        if (!atEnd() && peek() == '.' && peek(1) != '.') {
+        if (!tupleIndex && !atEnd() && peek() == '.' && peek(1) != '.') {
             isFloat = true;
             s += advance();
             while (!atEnd() && std::isdigit(peek())) s += advance();
@@ -269,11 +285,13 @@ Token Lexer::lexNumber() {
         tok.kind = TK::IntLit;
         // For unsigned literals (or numbers that exceed LLONG_MAX),
         // parse as unsigned long long and reinterpret the bit pattern.
+        bool tooBig = false;
         int base = isHex ? 16 : (isBinary ? 2 : (isOctal ? 8 : 10));
         if (isUnsigned) {
             // Parse as unsigned; reinterpret bits as int64_t.
             errno = 0;
             unsigned long long uval = std::strtoull(digits.c_str(), nullptr, base);
+            tooBig = errno == ERANGE;
             tok.intVal = static_cast<int64_t>(uval);
         } else {
             // Try signed; if it overflows LLONG range, reinterpret as unsigned.
@@ -283,13 +301,30 @@ Token Lexer::lexNumber() {
                 // Number exceeds signed range — parse unsigned and reinterpret.
                 errno = 0;
                 unsigned long long uval = std::strtoull(digits.c_str(), nullptr, base);
+                tooBig = errno == ERANGE;
                 tok.intVal = static_cast<int64_t>(uval);
             } else {
                 tok.intVal = sval;
             }
         }
+        if (tooBig)
+            diag_.error(startLoc_, "integer literal '" + s + "' is too large for any integer type");
+        // C reads a leading 0 as octal; SafeC reads decimal (octal is 0o17).
+        else if (base == 10 && digits.size() > 1 && digits[0] == '0' &&
+                 std::strtoll(digits.c_str(), nullptr, 8) != tok.intVal)
+            diag_.warn(startLoc_, "'" + s + "' is decimal " + std::to_string(tok.intVal) +
+                       " here, not octal as in C; write '0o" + digits.substr(digits.find_first_not_of('0')) +
+                       "' for octal or drop the leading 0");
     }
     return tok;
+}
+
+// '\0', '\12', '\033': up to three octal digits, the first already read.
+char Lexer::octalEscape(char first) {
+    int v = first - '0';
+    for (int i = 0; i < 2 && !atEnd() && peek() >= '0' && peek() <= '7'; ++i) v = v * 8 + (advance() - '0');
+    if (v > 255) diag_.error(curLoc(), "octal escape sequence out of range");
+    return static_cast<char>(v);
 }
 
 // ── String ────────────────────────────────────────────────────────────────────
@@ -315,7 +350,8 @@ Token Lexer::lexString() {
             case 'f':  s += '\f'; break;
             case 'v':  s += '\v'; break;
             case 'e':  s += '\x1b'; break; // GNU extension, as in clang/gcc
-            case '0':  s += '\0'; break;
+            case '0': case '1': case '2': case '3':
+            case '4': case '5': case '6': case '7': s += octalEscape(esc); break;
             case 'x': {
                 std::string hex;
                 while (hex.size() < 2 && !atEnd() && std::isxdigit(peek())) hex += advance();
@@ -348,7 +384,9 @@ Token Lexer::lexChar() {
         switch (esc) {
         case 'n': c = '\n'; break; case 't': c = '\t'; break;
         case 'r': c = '\r'; break; case '\\': c = '\\'; break;
-        case '\'': c = '\''; break; case '0': c = '\0'; break;
+        case '\'': c = '\''; break; 
+        case '0': case '1': case '2': case '3':
+        case '4': case '5': case '6': case '7': c = octalEscape(esc); break;
         case 'a': c = '\a'; break; case 'b': c = '\b'; break;
         case 'f': c = '\f'; break; case 'v': c = '\v'; break;
         case 'e': c = '\x1b'; break; case '"': c = '"'; break;
@@ -479,12 +517,20 @@ Token Lexer::lexPunct() {
 }
 
 // ── next() ────────────────────────────────────────────────────────────────────
+// Is the previous character the end of an operand ('t.0', 'f().1')? Then a
+// '.' followed by a digit is a tuple access, not the start of '.5'.
+bool Lexer::afterOperand(size_t back) const {
+    if (pos_ < back) return false;
+    unsigned char p = (unsigned char)src_[pos_ - back];
+    return std::isalnum(p) || p == '_' || p == ')' || p == ']';
+}
+
 Token Lexer::next() {
     skipWhitespaceAndComments();
     if (atEnd()) return {TK::Eof, "", {line_, col_, filename_}};
 
     char c = peek();
-    if (std::isdigit(c)) return lexNumber();
+    if (std::isdigit(c) || (c == '.' && std::isdigit(peek(1)) && !afterOperand())) return lexNumber();
     if (c == '"')         return lexString();
     if (c == '\'')        return lexChar();
     if (std::isalpha(c) || c == '_') return lexIdOrKeyword();

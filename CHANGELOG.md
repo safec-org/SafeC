@@ -30,8 +30,43 @@ release tags.
   (`tensor_conv2d`, the losses, `forward()`, ...) take `&FloatTensor`, not
   `const &FloatTensor`, since `backward()` writes the inputs' gradients.
 
+- A function that returns a value must return one on every path (`main`
+  excepted). A constant division by zero, a constant shift by the type's
+  width or more, a constant array index out of range (`a[1 + 2]`), a
+  negative array size, an integer literal too large for any type, duplicate
+  struct fields and braces initializing a union are errors too.
+- `int* a, b;` declares `b` as an `int`, as in C (it was an `int*`).
+
+### Added
+
+- More of C compiles as written: `unsigned x`, `long int`, `int const x`,
+  `register`; lists of fields, globals and typedefs (`int x, *y, z[2];`);
+  constant expressions as enumerators and case labels (`A = 1 << 3`);
+  anonymous enums; `typedef struct { ... } T, *PT;`; `struct T;`; types and
+  typedefs declared inside functions; nested initializers
+  (`{{1, 2}, {3, 4}}`), `char s[] = "text"`, `T a[] = {...}` at file scope,
+  addresses, strings, functions and enumerators in global initializers;
+  arrays of function pointers (`int (*ops[2])(int)`); `T* p = 0`, and
+  `p = &x` without a cast inside `unsafe`; `.5`, hex floats and octal
+  escapes (`"\033[0m"` was a NUL followed by `33[0m`).
+- A warning for an integer with a leading 0 whose value differs from C's
+  (`017` is 17 in SafeC; octal is `0o17`).
+
 ### Fixed
 
+- A union's payload counted an array, slice or optional as 8 bytes and
+  ignored padding, so storing a larger variant wrote past the union.
+  Payloads are now as large and as aligned as the largest variant.
+- `sizeof(x)` of a variable was 0; it is the size of the variable.
+- Braces on a struct with bit-fields wrote the wrong fields.
+- A struct that contains itself by value, `void v;`, and a name that is no
+  type (`Foo x;`) are reported where they are written; they crashed the
+  compiler or failed LLVM's verifier at 1:1. So are redefinitions.
+- `p = &x` inside a nested block, where `p` and `x` belong to the same outer
+  block, is no longer reported as escaping.
+- Statements after a `break` in a `case`, with a label among them, generated
+  invalid code.
+- `t.1.0` parses as two tuple accesses.
 - `GuiTypeface::load_memory()` with an empty buffer kept a pointer to its
   own stack; `LFQueue::drop()` read its slice after freeing it.
 

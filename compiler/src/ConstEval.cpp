@@ -19,9 +19,9 @@ namespace safec {
 // every aggregate (struct, array, enum, tuple, optional, ...), which meant
 // e.g. static_assert(sizeof(struct Foo) == N) was checking a number that
 // had nothing to do with Foo's real size.
-static uint64_t constEvalTypeAlign(const TypePtr &ty);
+uint64_t constEvalTypeAlign(const TypePtr &ty);
 
-static uint64_t constEvalTypeSize(const TypePtr &ty) {
+uint64_t constEvalTypeSize(const TypePtr &ty) {
     if (!ty) return 0;
     switch (ty->kind) {
     case TypeKind::Void:                   return 0;
@@ -46,17 +46,13 @@ static uint64_t constEvalTypeSize(const TypePtr &ty) {
     }
     case TypeKind::Struct: {
         auto &st = static_cast<const StructType &>(*ty);
-        if (st.isUnion) {
-            uint64_t maxSize = 0;
-            for (auto &f : st.fields) {
-                uint64_t s = constEvalTypeSize(f.type);
-                if (s > maxSize) maxSize = s;
-            }
-            if (!st.isPacked) {
-                uint64_t align = constEvalTypeAlign(ty);
-                if (align > 1) maxSize = (maxSize + align - 1) / align * align;
-            }
-            return maxSize;
+        if (st.isUnion) {   // { i32 tag, payload }, see CodeGen::lowerStructType
+            uint64_t payload = 0, align = constEvalTypeAlign(ty);
+            for (auto &f : st.fields) payload = std::max(payload, constEvalTypeSize(f.type));
+            uint64_t payloadAlign = 1;
+            for (auto &f : st.fields) payloadAlign = std::max(payloadAlign, constEvalTypeAlign(f.type));
+            uint64_t size = std::max<uint64_t>(4, payloadAlign) + payload;
+            return (size + align - 1) / align * align;
         }
         uint64_t offset = 0;
         uint64_t maxAlign = 1;
@@ -116,13 +112,14 @@ static uint64_t constEvalTypeSize(const TypePtr &ty) {
     }
     case TypeKind::Vector: {
         auto &vt = static_cast<const VectorType &>(*ty);
-        return constEvalTypeSize(vt.element) * (uint64_t)vt.width;
+        uint64_t bytes = constEvalTypeSize(vt.element) * (uint64_t)vt.width, a = constEvalTypeAlign(ty);
+        return (bytes + a - 1) / a * a;
     }
     default:                               return 8;
     }
 }
 
-static uint64_t constEvalTypeAlign(const TypePtr &ty) {
+uint64_t constEvalTypeAlign(const TypePtr &ty) {
     if (!ty) return 1;
     switch (ty->kind) {
     case TypeKind::Void:                   return 1;
@@ -146,8 +143,8 @@ static uint64_t constEvalTypeAlign(const TypePtr &ty) {
     }
     case TypeKind::Struct: {
         auto &st = static_cast<const StructType &>(*ty);
-        if (st.isPacked) return 1;
-        uint64_t maxAlign = 1;
+        if (st.isPacked && !st.isUnion) return 1;
+        uint64_t maxAlign = st.isUnion ? 4 : 1;   // a union starts with its i32 tag
         for (auto &f : st.fields) {
             uint64_t a = constEvalTypeAlign(f.type);
             if (a > maxAlign) maxAlign = a;
@@ -180,7 +177,10 @@ static uint64_t constEvalTypeAlign(const TypePtr &ty) {
     }
     case TypeKind::Vector: {
         auto &vt = static_cast<const VectorType &>(*ty);
-        return constEvalTypeAlign(vt.element);
+        // a SIMD register's natural alignment: its size, rounded up to 2^n
+        uint64_t bytes = constEvalTypeSize(vt.element) * (uint64_t)vt.width, a = 1;
+        while (a < bytes) a *= 2;
+        return a;
     }
     default:                               return 8;
     }
