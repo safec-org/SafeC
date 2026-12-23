@@ -808,10 +808,16 @@ void t_https() {
             ASSERT_STR_EQ(r.body.as_ptr(), "posted body");
             r.free();
             // a name the certificate doesn't have (another spelling of
-            // 127.0.0.1: macOS has no 127.0.0.2 on its loopback interface)
+            // 127.0.0.1: macOS has no 127.0.0.2 on its loopback interface,
+            // and "127.1" may not resolve on Windows)
+#if defined(_WIN32)
+            sprintf(url, "https://127.0.0.2:%d/hello", (int)srv.port);
+#else
             sprintf(url, "https://127.1:%d/hello", (int)srv.port);
+#endif
             r = http_fetch("GET", url, null, str_bytes(""), &o, null, &fok);
             ASSERT_FALSE(fok);
+            if (te.code != TLS_ERR_CERT_HOSTNAME) { printf("      %s: %d %s\n", url, te.code, te.message); }
             ASSERT_EQ(te.code, TLS_ERR_CERT_HOSTNAME);
             r.free();
             tc.free();

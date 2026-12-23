@@ -138,7 +138,9 @@ release tags.
   (it returns -1); a refused async connect could be reported as connected;
   a pipe's end of file was an error, and a pipe held 4 KB instead of 64;
   `time_gmtime` and `time_localtime` returned zeros; `mutex_trylock`
-  succeeded in the thread that already held the lock.
+  succeeded in the thread that already held the lock; `rwlock_tryrdlock`
+  and `rwlock_trywrlock` could report a lock they didn't get;
+  `HttpServer::stop()` waited for idle connections to time out.
 - `TestSuite` flushes after each test, so a crash or hang in a later one
   doesn't lose the results so far.
 

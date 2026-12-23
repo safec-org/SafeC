@@ -525,8 +525,8 @@ void t_env() {
         char tb[32];
         tm = time_gmtime(0LL);
         ASSERT_EQ(time_format(tb[..], "%Y-%m-%d", &tm), 10);
-        ASSERT_EQ(time_format(tb[0..4], "%Y-%m-%d", &tm), 0);   // too small
         ASSERT_STR_EQ((const char*)tb, "1970-01-01");
+        ASSERT_EQ(time_format(tb[0..4], "%Y-%m-%d", &tm), 0);   // too small: contents unspecified
 
         // sys: clocks go through time.h (correct clock ids on Linux and macOS)
         long long c0 = sys_cpu_time_ns();
