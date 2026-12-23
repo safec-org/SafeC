@@ -36,15 +36,15 @@ env:
 jobs:
   # ── macOS (Apple Silicon) ────────────────────────────────────────────────
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
@@ -86,17 +86,27 @@ jobs:
           SAFEC_HOME: ${{ github.workspace }}/SafeC
           CLANG_BIN: clang
 
+      - name: Std runtime tests
+        # tests/stdlib: every program there built against std and run.
+        run: |
+          cd SafeC/tests/stdlib
+          "$SAFEGUARD_BIN" test
+        env:
+          SAFEC: ${{ github.workspace }}/SafeC/compiler/build/safec
+          SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard
+          SAFEC_HOME: ${{ github.workspace }}/SafeC
+
   # ── Linux (x86_64) ────────────────────────────────────────────────────────
   linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
@@ -141,6 +151,17 @@ jobs:
           SAFEC_HOME: ${{ github.workspace }}/SafeC
           CLANG_BIN: clang-${{ env.LLVM_VERSION }}
 
+      - name: Std runtime tests
+        # tests/stdlib: every program there built against std and run.
+        run: |
+          cd SafeC/tests/stdlib
+          "$SAFEGUARD_BIN" test
+        env:
+          SAFEC: ${{ github.workspace }}/SafeC/compiler/build/safec
+          SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard
+          SAFEC_HOME: ${{ github.workspace }}/SafeC
+          SAFEC_CLANG: /usr/bin/clang-${{ env.LLVM_VERSION }}
+
       - name: Check the prebuilt std links with glibc 2.25
         # The std objects a release ships (package.sh) may only call glibc
         # functions that glibc 2.25 has (check-glibc.py --objects, against
@@ -163,7 +184,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
@@ -176,7 +197,7 @@ jobs:
             "lld-${{ env.LLVM_VERSION }}"
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -196,10 +217,63 @@ jobs:
           WASM_LD: /usr/bin/wasm-ld-${{ env.LLVM_VERSION }}
 
       - name: Upload the playground build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: scc-web
           path: SafeC/selfhost/web/
+
+  # ── Linux: sanitizers and fuzzing ─────────────────────────────────────────
+  # safec built with AddressSanitizer and UndefinedBehaviorSanitizer compiles
+  # its own tests and then a few minutes of mutated ones (compiler/tests/
+  # fuzz.py): a crash, a sanitizer report, a hang or invalid IR fails. The
+  # seed is the run number, printed with any failing input.
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout SafeC
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: SafeC
+
+      - name: Install LLVM
+        run: |
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh ${{ env.LLVM_VERSION }}
+          sudo apt-get install -y "llvm-${{ env.LLVM_VERSION }}-dev" "clang-${{ env.LLVM_VERSION }}" "lld-${{ env.LLVM_VERSION }}"
+
+      - name: Build safec with ASan and UBSan
+        run: |
+          LLVM_DIR="/usr/lib/llvm-${{ env.LLVM_VERSION }}/lib/cmake/llvm"
+          cmake -S SafeC/compiler -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLLVM_DIR="$LLVM_DIR" \
+            -DCMAKE_C_COMPILER="clang-${{ env.LLVM_VERSION }}" -DCMAKE_CXX_COMPILER="clang++-${{ env.LLVM_VERSION }}" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize=vptr,function -fno-sanitize-recover=undefined -O1"
+          cmake --build build-asan -j "$(nproc)"
+
+      - name: Compiler tests
+        run: SafeC/compiler/tests/run.sh
+        env:
+          SAFEC_BIN: ${{ github.workspace }}/build-asan/safec
+          SAFEC_CLANG: /usr/bin/clang-${{ env.LLVM_VERSION }}
+          MAX_SECONDS_SCALE: 10
+          ASAN_OPTIONS: detect_leaks=0
+
+      - name: Fuzz
+        # A pull request always gets the same programs, so a failure there is
+        # its own; main gets new ones on every run.
+        run: python3 SafeC/compiler/tests/fuzz.py build-asan/safec --seconds 300 --seed "$SEED" --keep fuzz-failures
+        env:
+          SEED: ${{ github.event_name == 'pull_request' && 1 || github.run_number }}
+          ASAN_OPTIONS: detect_leaks=0
+
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-failures
+          path: fuzz-failures
+          if-no-files-found: ignore
 
   # ── Linux: glibc 2.25 floor ───────────────────────────────────────────────
   # safeguard built as release.yml builds the Linux release binaries (in
@@ -211,7 +285,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
@@ -246,22 +320,23 @@ jobs:
   # prebuilt SDK archive, not Chocolatey or vcpkg — see that step's comment
   # for why).
   windows:
-    runs-on: windows-latest
+    # Not -latest: that has VS 2026, whose C++ library needs clang 22 or newer.
+    runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - name: Checkout SafeC
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: SafeC
 
       - name: Checkout sc-language-server
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: safec-org/sc-language-server
           path: sc-language-server
 
       - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
       - name: Install LLVM (official prebuilt SDK archive)
         # Third attempt at Windows LLVM acquisition. Chocolatey's llvm
@@ -364,3 +439,14 @@ jobs:
           SC_LSP_BIN: ${{ github.workspace }}/sc-language-server/build/sc-lsp.exe
           SAFEC_HOME: ${{ github.workspace }}/SafeC
           CLANG_BIN: clang
+
+      - name: Std runtime tests
+        shell: bash
+        # tests/stdlib: every program there built against std and run.
+        run: |
+          cd SafeC/tests/stdlib
+          "$SAFEGUARD_BIN" test
+        env:
+          SAFEC: ${{ github.workspace }}/SafeC/compiler/build/safec.exe
+          SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard.exe
+          SAFEC_HOME: ${{ github.workspace }}/SafeC

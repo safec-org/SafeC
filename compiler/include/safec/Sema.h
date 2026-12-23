@@ -3,6 +3,7 @@
 #include "safec/Clone.h"
 #include "safec/Diagnostic.h"
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 #include <map>
 #include <vector>
@@ -15,6 +16,8 @@ namespace safec {
 
 // ── Symbol kinds ──────────────────────────────────────────────────────────────
 enum class SymKind { Variable, Function, Type, Region, Enum };
+
+bool calleeNeverReturns(const FunctionDecl *fd);   // MemoryFlow.cpp
 
 struct Symbol {
     SymKind      kind;
@@ -58,6 +61,9 @@ public:
     Sema(TranslationUnit &tu, DiagEngine &diag);
 
     void setFreestanding(bool v) { freestanding_ = v; }
+    // --lint: also warn about locals never used and statements never reached.
+    void setLint(bool v) { lint_ = v; }
+    void reportUnusedLocals();
     // Target pointer width in bits (the width of size_t at the C boundary).
     void setPointerBits(unsigned b) { pointerBits_ = b; }
     // Functions the program provides itself, defined in another translation
@@ -146,6 +152,15 @@ private:
     // Is 'e' (an already-checked lvalue) volatile-qualified? See
     // CodeGen::isVolatileLValue, which mirrors this for code generation.
     bool isVolatileLValue(const Expr &e) const;
+    // The const variable whose own storage 'e' names (x, x.f, x[i] for a
+    // const x), or null: also null once a reference, pointer or slice is
+    // followed, since then that one's mutability applies.
+    const VarDecl *constRoot(const Expr &e) const;
+    // Writing to the place 'e' is forbidden: it is (part of) a const variable,
+    // or is reached through a 'const &T' or a '[]const T'.
+    bool isReadOnlyPlace(const Expr &e) const;
+    void checkConstDecay(const Expr &e, const TypePtr &to);   // a const array decaying to '&T'
+    void checkWritable(const Expr &e, SourceLocation loc, const char *what);
     TypePtr checkDeref(UnaryExpr &e);
     TypePtr checkNew(NewExpr &e);
     TypePtr checkTupleLit(TupleLitExpr &e);
@@ -158,6 +173,23 @@ private:
     // the target isn't a struct or array — e.g. type is still being
     // inferred from the initializer.
     TypePtr checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy);
+    std::string whyNotAnObject(const TypePtr &t) const;
+    void checkStructLayouts();
+    void checkCondition(const Expr &e, const TypePtr &t);
+    void checkComparable(BinaryExpr &e, const TypePtr &a, const TypePtr &b);
+    void checkMissingReturn(FunctionDecl &fn);
+    bool lint_ = false;
+    // Locals declared, by position: a generic function's body is checked once
+    // per instance, and one use in any of them is enough.
+    struct LintLocal { std::string name; SourceLocation loc; bool used = false; };
+    std::map<std::tuple<std::string, unsigned, unsigned, std::string>, LintLocal> lintLocals_;
+    std::unordered_map<const VarDecl *, LintLocal *> lintDecls_;
+    std::set<std::tuple<std::string, unsigned, unsigned>> lintUnreachable_;
+    void checkConstOperand(BinaryOp op, const TypePtr &lhsTy, const Expr &rhs);
+    std::unordered_map<std::string, StructDecl *> structDecls_;   // for field locations
+    TypePtr resolveSizeofOperand(const TypePtr &ty);
+    TypePtr checkInitializer(ExprPtr &init, const TypePtr &to);
+    TypePtr sizeArrayFromInit(const TypePtr &ty, const Expr *init);
 
     // ── Heap/arena lifetime analysis ─────────────────────────────────────────
     // Use-after-free, double-free and use-after-arena-reset/free_to checking
@@ -362,6 +394,8 @@ private:
     // "StructName::method" → the FunctionDecl synthesized from the struct
     // body's declaration, which an out-of-line definition must match.
     std::unordered_map<std::string, FunctionDecl*> methodBodyDecl_;
+    std::unordered_map<std::string, FunctionDecl*> fnDecls_;   // free functions; the definition once seen
+    int instanceDepth_ = 0;   // nested instantiateGenericStruct calls
     // Re-resolves the struct-body method declarations once every top-level
     // declaration is collected: a typedef or struct declared after the
     // struct that mentions it. Names still unresolved are unknown types.

@@ -50,7 +50,7 @@ struct LoraMlp {
     float scale;              // alpha / r
     struct Rng rng;
 
-    &FloatTensor forward(const &FloatTensor x);
+    &FloatTensor forward(&FloatTensor x);
     // Parameterized (module.h): the adapters (A_0, B_0, A_1, B_1, ...), which
     // are all that trains and all a LoRA file holds.
     void collect_params(&Vec<&FloatTensor> out) const;
@@ -103,7 +103,7 @@ struct QLoraMlp {
     float scale;
     struct Rng rng;
 
-    &FloatTensor forward(const &FloatTensor x);
+    &FloatTensor forward(&FloatTensor x);
     // Parameterized (module.h): the adapters, as for LoraMlp.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;

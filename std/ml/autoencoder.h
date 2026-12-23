@@ -57,16 +57,16 @@ struct Autoencoder {
     float lastRecon;     // last loss call's reconstruction term
     float lastPenalty;   // ... and its sparsity term
 
-    &FloatTensor encode(const &FloatTensor x);         // [m, latent]
-    &FloatTensor decode(const &FloatTensor z);         // [m, inDim]
-    &FloatTensor reconstruct(const &FloatTensor x);
+    &FloatTensor encode(&FloatTensor x);         // [m, latent]
+    &FloatTensor decode(&FloatTensor z);         // [m, inDim]
+    &FloatTensor reconstruct(&FloatTensor x);
     // Parameterized (module.h).
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
     void drop();
     void free() consume;   // = drop()
 
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 
     static struct Autoencoder new(unsigned long inDim, const &AutoencoderConfig cfg);
 };
@@ -106,9 +106,9 @@ struct Vae {
     float lastKl;
 
     // mu of q(z|x) (y: class indices, read only by a CVAE).
-    &FloatTensor encode(const &FloatTensor x, const &FloatTensor y);
-    &FloatTensor decode(const &FloatTensor z, const &FloatTensor y);
-    &FloatTensor reconstruct(const &FloatTensor x, const &FloatTensor y);   // decode(mu)
+    &FloatTensor encode(&FloatTensor x, const &FloatTensor y);
+    &FloatTensor decode(&FloatTensor z, const &FloatTensor y);
+    &FloatTensor reconstruct(&FloatTensor x, const &FloatTensor y);   // decode(mu)
     // n new samples from the prior; 'labels' (n class indices) for a CVAE,
     // null for an unconditional VAE.
     &FloatTensor sample(unsigned long n, ?&FloatTensor labels);
@@ -118,7 +118,7 @@ struct Vae {
     void drop();
     void free() consume;   // = drop()
 
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 
     static struct Vae new(unsigned long inDim, const &VaeConfig cfg);
 };
@@ -160,16 +160,16 @@ struct VqVae {
     float lastVq;                 // codebook + commitment terms
     float lastPerplexity;         // exp(entropy) of code use in the last batch
 
-    &FloatTensor encode(const &FloatTensor x);         // [m] code indices
+    &FloatTensor encode(&FloatTensor x);         // [m] code indices
     &FloatTensor decode(const &FloatTensor codes);     // indices -> [m, inDim]
-    &FloatTensor reconstruct(const &FloatTensor x);
+    &FloatTensor reconstruct(&FloatTensor x);
     // Parameterized (module.h).
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
     void drop();
     void free() consume;   // = drop()
 
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 
     static struct VqVae new(unsigned long inDim, const &VqVaeConfig cfg);
 };
@@ -204,16 +204,16 @@ struct ConvAutoencoder {
     int   recon;           // RECON_MSE / RECON_BCE
     float lastRecon;
 
-    &FloatTensor encode(const &FloatTensor x);
-    &FloatTensor decode(const &FloatTensor z);
-    &FloatTensor reconstruct(const &FloatTensor x);
+    &FloatTensor encode(&FloatTensor x);
+    &FloatTensor decode(&FloatTensor z);
+    &FloatTensor reconstruct(&FloatTensor x);
     // Parameterized (module.h).
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
     void drop();
     void free() consume;   // = drop()
 
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 
     static struct ConvAutoencoder new(struct ConvNet enc, struct ConvNet dec, int recon);
 };
@@ -237,9 +237,9 @@ struct ConvVae {
     float lastRecon;
     float lastKl;
 
-    &FloatTensor encode(const &FloatTensor x, const &FloatTensor y);        // mu
-    &FloatTensor decode(const &FloatTensor z, const &FloatTensor y);
-    &FloatTensor reconstruct(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor encode(&FloatTensor x, const &FloatTensor y);        // mu
+    &FloatTensor decode(&FloatTensor z, const &FloatTensor y);
+    &FloatTensor reconstruct(&FloatTensor x, const &FloatTensor y);
     // n samples from the prior; 'labels' (n class indices) for a conditional
     // VAE, null otherwise.
     &FloatTensor sample(unsigned long n, ?&FloatTensor labels);
@@ -249,7 +249,7 @@ struct ConvVae {
     void drop();
     void free() consume;   // = drop()
 
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 
     static struct ConvVae new(struct ConvNet enc, struct ConvNet dec, const &VaeConfig cfg);
 };

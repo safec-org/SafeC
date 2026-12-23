@@ -1009,6 +1009,9 @@ static int cuda_lanes_copy_(unsigned char* host, unsigned long long dev, unsigne
             while (g_cuda_lane_pending != 0UL) cond_wait(&g_cuda_lane_done, &g_cuda_lane_mu);
             mutex_unlock(&g_cuda_lane_mu);
         }
+        mutex_lock(&g_cuda_lane_mu);
+        g_cuda_lane_job = null;   // 'j' ends with this function
+        mutex_unlock(&g_cuda_lane_mu);
     }
     int ok = 1;
     unsigned long k = 0UL;

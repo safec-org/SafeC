@@ -98,7 +98,7 @@ void train_report_epoch_(&TrainReport rep, unsigned long epoch, float mean, unsi
 // Internal: one epoch of trainer_fit over dl (its next pass), the step
 // tensors in stepArena. Returns the mean batch loss and sets *batches.
 generic<T>
-float trainer_epoch_(&T model, fn &FloatTensor(&T, const &FloatTensor, const &FloatTensor) lossFn, &Optimizer opt,
+float trainer_epoch_(&T model, fn &FloatTensor(&T, &FloatTensor, &FloatTensor) lossFn, &Optimizer opt,
                      &DataLoader dl, &TensorArena stepArena, float clipNorm, &unsigned long batches) {
     struct TrainLossSum sum = trainer_loss_sum_();
     struct Batch b;
@@ -115,7 +115,7 @@ float trainer_epoch_(&T model, fn &FloatTensor(&T, const &FloatTensor, const &Fl
 }
 
 generic<T>
-struct TrainReport trainer_fit(&T model, fn &FloatTensor(&T, const &FloatTensor, const &FloatTensor) lossFn,
+struct TrainReport trainer_fit(&T model, fn &FloatTensor(&T, &FloatTensor, &FloatTensor) lossFn,
                                &Optimizer opt, const &Dataset data, const &TrainConfig cfg) {
     struct TrainReport rep = train_report_new_();
     trainer_place_(opt, cfg.device);
@@ -139,7 +139,7 @@ struct TrainReport trainer_fit(&T model, fn &FloatTensor(&T, const &FloatTensor,
 
 // Mean loss over a dataset without gradients (validation).
 generic<T>
-float trainer_evaluate(&T model, fn &FloatTensor(&T, const &FloatTensor, const &FloatTensor) lossFn,
+float trainer_evaluate(&T model, fn &FloatTensor(&T, &FloatTensor, &FloatTensor) lossFn,
                        const &Dataset data, unsigned long batchSize) {
     struct DataLoader dl = DataLoader::new(data, batchSize, 0, 0UL);
     struct TensorArena stepArena = TensorArena::new(0UL);
@@ -164,7 +164,7 @@ float trainer_evaluate(&T model, fn &FloatTensor(&T, const &FloatTensor, const &
 // Classification accuracy over a dataset: 'logitsFn' maps a batch to
 // [rows, classes] logits.
 generic<T>
-float trainer_accuracy(&T model, fn &FloatTensor(&T, const &FloatTensor) logitsFn,
+float trainer_accuracy(&T model, fn &FloatTensor(&T, &FloatTensor) logitsFn,
                        const &Dataset data, unsigned long batchSize) {
     struct DataLoader dl = DataLoader::new(data, batchSize, 0, 0UL);
     struct TensorArena stepArena = TensorArena::new(0UL);

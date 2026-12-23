@@ -35,6 +35,9 @@ static const int SIG_TSTP() { return 20; }  // Stop typed at terminal
 #endif
 static const int SIG_WINCH(){ return 28; }  // Window size change
 
+// Windows has only SIG_INT, SIG_ILL, SIG_ABRT, SIG_FPE, SIG_SEGV and
+// SIG_TERM, and goes back to the default handling when one is delivered.
+//
 // Install a handler for signal sig. 0 on success, -1 on error (an
 // invalid or uncatchable signal).
 int signal_handle(int sig, fn void(int) handler);
@@ -48,10 +51,13 @@ void signal_ignore(int sig);
 // Send signal sig to the calling process.
 int signal_raise(int sig);
 
-// Send signal sig to process with the given PID (requires <sys/types.h>).
+// Send signal sig to the process with the given PID; 0 only checks that it
+// exists. 0 on success, -1 on error. Windows has no signals between
+// processes: SIG_KILL() and SIG_TERM() end another process, the rest fail.
 int signal_kill(int pid, int sig);
 
-// Block until any signal arrives (pause).
+// Block until any signal arrives (pause). On Windows, where handlers run on
+// a thread of their own, it never returns.
 void signal_pause();
 
 } // namespace std

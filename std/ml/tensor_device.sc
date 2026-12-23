@@ -1057,7 +1057,7 @@ static void tdev_attn_backward_(&FloatTensor selfPtr) {
     }
 }
 
-?&FloatTensor tensor_attention_fused_(const &FloatTensor q, const &FloatTensor k, const &FloatTensor v,
+?&FloatTensor tensor_attention_fused_(&FloatTensor q, &FloatTensor k, &FloatTensor v,
                                       unsigned long heads, int causal, unsigned long window, float scale) {
     unsafe {
         if (heads == 0UL || q->ndim != 2UL || k->ndim != 2UL || v->ndim != 2UL) return null;
@@ -1143,7 +1143,7 @@ static void tdev_loss_backward_(&FloatTensor selfPtr) {
     }
 }
 
-?&FloatTensor tdev_loss_(const &FloatTensor x, const &FloatTensor t, int kind, float k) {
+?&FloatTensor tdev_loss_(&FloatTensor x, &FloatTensor t, int kind, float k) {
     int d;
     unsafe { d = tensor_op_device_raw_((FloatTensor*)x, (FloatTensor*)t, (FloatTensor*)0); }
     if (d == DEVICE_CPU) return null;
@@ -1451,7 +1451,7 @@ static void tdev_conv_bwd_(&FloatTensor selfPtr, int skipX, int skipW) {
 
 static void tdev_conv_backward_(&FloatTensor selfPtr) { tdev_conv_bwd_(selfPtr, 0, 0); }
 
-?&FloatTensor tdev_conv_(const &FloatTensor x, const &FloatTensor w, const &FloatTensor b, int transpose,
+?&FloatTensor tdev_conv_(&FloatTensor x, &FloatTensor w, &FloatTensor b, int transpose,
                          unsigned long C, unsigned long H, unsigned long W,
                          unsigned long oC, unsigned long oH, unsigned long oW,
                          unsigned long kH, unsigned long kW, unsigned long sH, unsigned long sW,

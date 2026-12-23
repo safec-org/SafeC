@@ -550,7 +550,10 @@ int main(int argc, char** argv) {
 
     // ── unknown ───────────────────────────────────────────────────────────────
     if (cmd == "--help" || cmd == "-h") { usage(); return 0; }
-    std::cerr << "safeguard: unknown command '" << cmd << "'\n\n";
-    usage();
+    std::cerr << "safeguard: unknown command '" << cmd << "'"
+              << safeguard::didYouMean(cmd, { "new", "init", "build", "check", "run", "test", "clean", "lint",
+                                              "format", "doc", "publish", "bundle", "fetch", "verify-lock",
+                                              "std-modules", "version" })
+              << "\nRun 'safeguard --help' for the list of commands.\n";
     return 1;
 }

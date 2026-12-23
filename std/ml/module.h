@@ -51,12 +51,12 @@ trait Parameterized {
 }
 
 trait Forward {
-    &FloatTensor forward(const &FloatTensor x);
+    &FloatTensor forward(&FloatTensor x);
 }
 
 trait Objective {
     // The model's own training loss on a batch (1 element).
-    &FloatTensor loss(const &FloatTensor x, const &FloatTensor y);
+    &FloatTensor loss(&FloatTensor x, const &FloatTensor y);
 }
 
 trait Module : Parameterized + Forward {}
@@ -64,7 +64,7 @@ trait Module : Parameterized + Forward {}
 trait LossModel : Parameterized + Objective {}
 
 trait CondModule : Parameterized {
-    &FloatTensor forward(const &FloatTensor x, const &FloatTensor c);   // c: the conditioning
+    &FloatTensor forward(&FloatTensor x, const &FloatTensor c);   // c: the conditioning
 }
 
 trait Recurrent : Parameterized {
@@ -216,7 +216,7 @@ int model_copy(&M dst, const &M src) { return model_soft_update(dst, src, (float
 
 // A built-in loss (TRAIN_LOSS_*) of m's output against y.
 generic<M: Module>
-&FloatTensor module_loss(&M m, int loss, const &FloatTensor x, const &FloatTensor y) {
+&FloatTensor module_loss(&M m, int loss, &FloatTensor x, &FloatTensor y) {
     &FloatTensor out = m.forward(x);
     if (loss == TRAIN_LOSS_MSE) return tensor_mse_loss(out, y);
     if (loss == TRAIN_LOSS_BCE) return tensor_bce_logits_loss(out, y);
@@ -225,7 +225,7 @@ generic<M: Module>
 
 // forward(x) without recording gradients.
 generic<M: Module>
-&FloatTensor module_predict(&M m, const &FloatTensor x) {
+&FloatTensor module_predict(&M m, &FloatTensor x) {
     struct GradGuard noGrad = Autograd::get().no_grad();
     &FloatTensor y = m.forward(x);
     noGrad.restore();

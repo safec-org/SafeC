@@ -190,14 +190,12 @@ void check_block(int s) {
     pop_scope();
 }
 
-void check_cond(int c, int is_while) {
+void check_cond(int c) {
     int t = check_expr(c);
     int k = g_ty[t].kind;
     if (is_err(t) == 1) { return; }
-    if (ty_is_int(t) == 1 || k == TY_PTR) { return; }
-    if (is_while == 0 && k == TY_REF) { return; }
-    if (is_while == 1) { err_at(c, "while condition must be boolean or numeric"); }
-    else { err_at(c, "condition must be boolean or numeric"); }
+    if (ty_is_int(t) == 1 || ty_is_float(t) == 1 || k == TY_PTR || k == TY_REF) { return; }
+    err_at(c, "condition must be boolean or numeric");
 }
 
 int strip_arr(int t) {
@@ -431,7 +429,7 @@ void check_stmt(int s) {
         return;
     }
     if (k == S_IF) {
-        check_cond(g_node[s].a, 0);
+        check_cond(g_node[s].a);
         check_stmt(g_node[s].b);
         if (g_node[s].c != 0) { check_stmt(g_node[s].c); }
         return;
@@ -450,7 +448,7 @@ void check_stmt(int s) {
         return;
     }
     if (k == S_WHILE || k == S_DO) {
-        check_cond(g_node[s].a, 1);
+        check_cond(g_node[s].a);
         g_loop_depth = g_loop_depth + 1;
         check_stmt(g_node[s].b);
         g_loop_depth = g_loop_depth - 1;

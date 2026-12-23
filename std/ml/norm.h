@@ -31,7 +31,7 @@ struct LayerNorm {
     unsigned long dim;
     float eps;       // 1e-5
 
-    &FloatTensor forward(const &FloatTensor x) const;
+    &FloatTensor forward(&FloatTensor x) const;
     // Parameterized (module.h): the trained tensors, and what a copy or a file carries.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;
@@ -50,7 +50,7 @@ struct AdaLN {
     float eps;
 
     // x [m, dim], cond [m, condDim] (one conditioning row per sample).
-    struct AdaLNOut forward(const &FloatTensor x, const &FloatTensor cond) const;
+    struct AdaLNOut forward(&FloatTensor x, const &FloatTensor cond) const;
     // Parameterized (module.h): the trained tensors, and what a copy or a file carries.
     void collect_params(&Vec<&FloatTensor> out) const;
     void collect_state(&Vec<&FloatTensor> out) const;

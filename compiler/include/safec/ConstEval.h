@@ -71,6 +71,10 @@ struct ConstValue {
 //   - Recursion depth:   kMaxRecursion  = 256
 //   - Loop iterations:   kLoopLimit     = 1,000,000
 //   - Instruction budget:kInstrBudget   = 10,000,000 per top-level evaluation
+// Size and alignment of a type as CodeGen lays it out.
+uint64_t constEvalTypeSize(const TypePtr &ty);
+uint64_t constEvalTypeAlign(const TypePtr &ty);
+
 class ConstEvalEngine {
 public:
     ConstEvalEngine(TranslationUnit &tu, DiagEngine &diag);
@@ -165,7 +169,7 @@ private:
     void checkFunctionForConstevalCalls(const FunctionDecl &fn, bool inConstContext);
     void checkStmtForConstevalCalls(const Stmt &s, bool inConstContext);
     void checkExprForConstevalCalls(const Expr &e, bool inConstContext);
-    void resolveIfConstInStmt(Stmt &s);  // fill constResult on IfConstStmt nodes
+    void resolveIfConstInStmt(Stmt &s, bool constFn);  // fill constResult on IfConstStmt nodes
 
     // ── Helpers ───────────────────────────────────────────────────────────────
     FunctionDecl *lookupFn(const std::string &name) const;

@@ -569,7 +569,7 @@ static void cn_cnn_forward_(const &CnGeom_ g, const float* x, const float* w, co
     }
 }
 
-&FloatTensor tensor_conv2d_ex(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv2d_ex(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                          unsigned long inC, unsigned long inH, unsigned long inW, const &Conv2dSpec spec) {
     if (spec.groups == 1UL) {
         unsigned long outC0;
@@ -618,7 +618,7 @@ static void cn_cnn_forward_(const &CnGeom_ g, const float* x, const float* w, co
     return out;
 }
 
-&FloatTensor tensor_conv_transpose2d_ex(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv_transpose2d_ex(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                                    unsigned long inC, unsigned long inH, unsigned long inW, const &Conv2dSpec spec) {
     if (spec.groups == 1UL) {
         unsigned long outC0;
@@ -666,7 +666,7 @@ static void cn_cnn_forward_(const &CnGeom_ g, const float* x, const float* w, co
     return out;
 }
 
-&FloatTensor tensor_conv2d(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv2d(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                       unsigned long inC, unsigned long inH, unsigned long inW,
                       unsigned long kH, unsigned long kW,
                       unsigned long stride, unsigned long padding) {
@@ -675,7 +675,7 @@ static void cn_cnn_forward_(const &CnGeom_ g, const float* x, const float* w, co
     return tensor_conv2d_ex(x, weight, bias, inC, inH, inW, &s);
 }
 
-&FloatTensor tensor_conv_transpose2d(const &FloatTensor x, const &FloatTensor weight, const &FloatTensor bias,
+&FloatTensor tensor_conv_transpose2d(&FloatTensor x, &FloatTensor weight, &FloatTensor bias,
                                 unsigned long inC, unsigned long inH, unsigned long inW,
                                 unsigned long kH, unsigned long kW,
                                 unsigned long stride, unsigned long padding) {
@@ -1492,7 +1492,7 @@ static void cn_bn_backward_(&FloatTensor selfPtr) {
     }
 }
 
-&FloatTensor tensor_batch_norm(const &FloatTensor x, const &FloatTensor gamma, const &FloatTensor beta,
+&FloatTensor tensor_batch_norm(&FloatTensor x, &FloatTensor gamma, &FloatTensor beta,
                           &FloatTensor runMean, &FloatTensor runVar,
                           unsigned long channels, unsigned long plane,
                           int training, float momentum, float eps) {
@@ -1704,7 +1704,7 @@ static void cn_gn_backward_(&FloatTensor selfPtr) {
     }
 }
 
-&FloatTensor tensor_group_norm(const &FloatTensor x, const &FloatTensor gamma, const &FloatTensor beta,
+&FloatTensor tensor_group_norm(&FloatTensor x, &FloatTensor gamma, &FloatTensor beta,
                           unsigned long channels, unsigned long plane, unsigned long groups, float eps) {
     unsigned long batch = cn_batch_(x, channels * plane, "tensor_group_norm: x is not [batch, channels*plane]");
     if (groups == 0UL || channels % groups != 0UL)
@@ -1854,7 +1854,7 @@ static void cn_sn_backward_(&FloatTensor selfPtr) {
 // draw per value, or per (image, channel) plane for dropout2d); tensor_mul
 // carries the gradient.
 
-static &FloatTensor cn_dropout_(const &FloatTensor x, unsigned long plane, float p, int training, &Rng rng) {
+static &FloatTensor cn_dropout_(&FloatTensor x, unsigned long plane, float p, int training, &Rng rng) {
     if (!training || p <= (float)0.0) return x;
     &FloatTensor mask = __tensor_alloc_uninit_like(x);
     float keep = p >= (float)1.0 ? (float)0.0 : (float)1.0 / ((float)1.0 - p);
@@ -1870,11 +1870,11 @@ static &FloatTensor cn_dropout_(const &FloatTensor x, unsigned long plane, float
     return tensor_mul(x, mask);
 }
 
-&FloatTensor FloatTensor::dropout(float p, int training, &Rng rng) const {
+&FloatTensor FloatTensor::dropout(float p, int training, &Rng rng) {
     return cn_dropout_(self, 1UL, p, training, rng);
 }
 
-&FloatTensor FloatTensor::dropout2d(unsigned long channels, unsigned long plane, float p, int training, &Rng rng) const {
+&FloatTensor FloatTensor::dropout2d(unsigned long channels, unsigned long plane, float p, int training, &Rng rng) {
     cn_batch_(self, channels * plane, "Tensor::dropout2d: x is not [batch, channels*plane]");
     return cn_dropout_(self, plane == 0UL ? 1UL : plane, p, training, rng);
 }
@@ -2234,7 +2234,7 @@ static &FloatTensor cn_weight_(const &ConvNet n, const &ConvLayer l) {
     return tensor_spectral_norm(w, *n.buffers.at(l.buffer), 1UL, n.training);
 }
 
-static &FloatTensor cn_layer_forward_(const &ConvNet n, const &ConvLayer l, const &FloatTensor x, &Vec<&FloatTensor> saved) {
+static &FloatTensor cn_layer_forward_(const &ConvNet n, const &ConvLayer l, &FloatTensor x, &Vec<&FloatTensor> saved) {
     int k = l.kind;
     if (k == CONV_LAYER_CONV)
         return tensor_conv2d_ex(x, cn_weight_(n, l), *n.params.at(l.param + 1UL), l.inC, l.inH, l.inW, &l.conv);
@@ -2273,7 +2273,7 @@ static &FloatTensor cn_layer_forward_(const &ConvNet n, const &ConvLayer l, cons
 
 // The layer and its activation: a batch / group norm and a ReLU or leaky
 // ReLU after it run as one device op.
-static &FloatTensor cn_layer_act_(const &ConvNet n, const &ConvLayer l, const &FloatTensor x, &Vec<&FloatTensor> saved) {
+static &FloatTensor cn_layer_act_(const &ConvNet n, const &ConvLayer l, &FloatTensor x, &Vec<&FloatTensor> saved) {
     if (l.act == ACT_NONE || l.act == ACT_RELU || l.act == ACT_LEAKY) {
         if (l.kind == CONV_LAYER_BATCHNORM) {
             match (tdev_batch_norm_(x, *n.params.at(l.param), *n.params.at(l.param + 1UL), *n.buffers.at(l.buffer),
@@ -2293,7 +2293,7 @@ static &FloatTensor cn_layer_act_(const &ConvNet n, const &ConvLayer l, const &F
     return cn_layer_forward_(n, l, x, saved).activate(l.act);
 }
 
-&FloatTensor ConvNet::forward(const &FloatTensor x) const {
+&FloatTensor ConvNet::forward(&FloatTensor x) const {
     struct Vec<&FloatTensor> saved = vec_new();
     &FloatTensor h = x;
     unsigned long i = 0UL;

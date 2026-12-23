@@ -10,13 +10,8 @@ extern long long time(long long* t);
 extern size_t strftime(char* s, size_t max, const char* format, const int* tm);
 extern long long mktime(int* tm);
 
-// gmtime_r/localtime_r/strptime are POSIX, not in any C standard --
-// Windows/MSVC's UCRT doesn't export them (same class of link failure as
-// drand48/clock_gettime elsewhere in this file). A real Windows port needs
-// SYSTEMTIME/FileTimeToSystemTime plus its own timezone-database story,
-// not a one-line substitute the way time_wall_ns/time_sleep_ns below got —
-// out of scope here. Stubbed honestly instead of silently wrong: zeroed
-// output / a real failure return, not fabricated calendar fields.
+// gmtime_r, localtime_r and strptime are POSIX. Windows has the first two
+// under other names, and no strptime: time_parse fails there.
 // struct tm begins with the 9 int fields TimeFields mirrors; platform
 // extras (tm_gmtoff, tm_zone) fit in the 14-int buffers used here.
 static struct TimeFields time_from_tm_(const &int tm) {
@@ -38,17 +33,21 @@ static void time_to_tm_(const &TimeFields f, &int tm) {
 }
 
 #ifdef _WIN32
+extern int _gmtime64_s(int* tm, const long long* t);
+extern int _localtime64_s(int* tm, const long long* t);
+
 inline struct TimeFields time_gmtime(long long t) {
     int tm_buf[14];
-    int i = 0;
-    while (i < 14) { tm_buf[i] = 0; i = i + 1; }
+    unsafe { _gmtime64_s(&tm_buf[0], (const long long*)&t); }   // -1s if it fails
     return time_from_tm_(&tm_buf[0]);
 }
 inline struct TimeFields time_localtime(long long t) {
-    return time_gmtime(t);
+    int tm_buf[14];
+    unsafe { _localtime64_s(&tm_buf[0], (const long long*)&t); }
+    return time_from_tm_(&tm_buf[0]);
 }
 inline int time_parse(const &char s, const &char fmt, &TimeFields tm) {
-    return 0; // not implemented on Windows -- see comment above
+    return 0;
 }
 #else
 extern int* gmtime_r(const long long* t, int* tm);

@@ -148,6 +148,9 @@ std::vector<std::string> resolveFeatures(const Manifest& m,
                                           const std::vector<std::string>& requested,
                                           bool noDefault);
 
+// "; did you mean 'x'?" for the known name closest to 'word', or "".
+std::string didYouMean(const std::string& word, const std::vector<std::string>& known);
+
 class ManifestParser {
 public:
     // Parse a Package.toml file.  Throws std::runtime_error on malformed input.

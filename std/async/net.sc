@@ -18,10 +18,6 @@ extern int recv(unsigned long long fd, unsigned char* buf, int count, int flags)
 extern int send(unsigned long long fd, const unsigned char* buf, int count, int flags);
 extern int closesocket(unsigned long long fd);
 extern int getsockname(unsigned long long fd, unsigned char* addr, int* len);
-extern int getpeername(unsigned long long fd, unsigned char* addr, int* len);
-extern int getsockopt(unsigned long long fd, int level, int name, unsigned char* val, int* len);
-#define ASYNC_SOL_SOCKET_ 0xffff
-#define ASYNC_SO_ERROR_   0x1007
 
 static long long async_raw_read_(int fd, unsigned char* buf, unsigned long n) {
     unsafe { return (long long)recv((unsigned long long)fd, buf, (int)n, 0); }
@@ -35,14 +31,25 @@ int async_sock_close(int fd) {
 static int async_getsockname_(int fd, unsigned char* addr, &int len) {
     unsafe { return getsockname((unsigned long long)fd, addr, (int*)len); }
 }
-static int async_getpeername_(int fd, unsigned char* addr, &int len) {
-    unsafe { return getpeername((unsigned long long)fd, addr, (int*)len); }
-}
-static int async_so_error_(int fd) {
-    int err = 0;
-    int len = 4;
-    unsafe { getsockopt((unsigned long long)fd, ASYNC_SOL_SOCKET_, ASYNC_SO_ERROR_, (unsigned char*)&err, &len); }
-    return err;
+// fd_set and timeval, with room for one socket.
+struct AsyncFdSet1_ { unsigned int count; unsigned long long fd; };
+struct AsyncTimeval_ { int sec; int usec; };
+extern int select(int nfds, AsyncFdSet1_* r, AsyncFdSet1_* w, AsyncFdSet1_* e, const AsyncTimeval_* timeout);
+
+// 1 connected, 0 still connecting, -1 failed. Not getpeername(), which can
+// succeed on Windows while the connect is still in flight and may yet fail:
+// select() says writable once connected, and an exception when it failed.
+static int async_sock_connected_(int fd) {
+    struct AsyncFdSet1_ w;
+    struct AsyncFdSet1_ e;
+    w.count = 1U; w.fd = (unsigned long long)fd;
+    e.count = 1U; e.fd = (unsigned long long)fd;
+    struct AsyncTimeval_ now;
+    now.sec = 0; now.usec = 0;
+    int n;
+    unsafe { n = select(0, (AsyncFdSet1_*)0, &w, &e, (const AsyncTimeval_*)&now); }
+    if (n < 0 || e.count != 0U) return -1;
+    return n > 0 ? 1 : 0;
 }
 #else
 extern ssize_t read(int fd, unsigned char* buf, size_t count);
@@ -107,6 +114,7 @@ unsigned short async_sock_local_port(int fd) {
     return (unsigned short)(((unsigned int)sa[2] << 8) | (unsigned int)sa[3]);
 }
 
+#if !defined(_WIN32)
 // 1 connected, 0 still connecting, -1 failed.
 static int async_sock_connected_(int fd) {
     unsigned char sa[16];
@@ -117,6 +125,7 @@ static int async_sock_connected_(int fd) {
     if (async_so_error_(fd) != 0) return -1;
     return 0;
 }
+#endif
 
 // ── IoDriver ───────────────────────────────────────────────────────────────
 // Registration id = serial * 512 + slot + 1.

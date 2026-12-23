@@ -52,7 +52,7 @@ void t_adagrad_lion() {
 }
 
 // ── Gradient checks ──────────────────────────────────────────────────────────
-static &FloatTensor gc_loss_(int which, &FloatTensor x, const &FloatTensor aux, const &AdaLN ad, const &FloatTensor cond) {
+static &FloatTensor gc_loss_(int which, &FloatTensor x, &FloatTensor aux, const &AdaLN ad, const &FloatTensor cond) {
     if (which == 0) return (tensor_mul(x.layer_norm((float)0.00001), aux)).sum();
     if (which == 1) return (tensor_mul(tensor_mul_row(x, aux.slice_cols(0UL, 1UL)), aux)).sum();
     if (which == 2) return tensor_mul(x.slice_cols(1UL, 2UL), aux.slice_cols(0UL, 2UL)).sum();
@@ -242,18 +242,18 @@ void t_adaln_conditioning() {
 }
 
 // ── LoRA ─────────────────────────────────────────────────────────────────────
-static &FloatTensor base_loss_(&Mlp m, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor base_loss_(&Mlp m, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(m.forward(x), y);
 }
-static &FloatTensor base_logits_(&Mlp m, const &FloatTensor x) { return m.forward(x); }
-static &FloatTensor lora_loss_(&LoraMlp l, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor base_logits_(&Mlp m, &FloatTensor x) { return m.forward(x); }
+static &FloatTensor lora_loss_(&LoraMlp l, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(l.forward(x), y);
 }
-static &FloatTensor lora_logits_(&LoraMlp l, const &FloatTensor x) { return l.forward(x); }
-static &FloatTensor qlora_loss_(&QLoraMlp q, const &FloatTensor x, const &FloatTensor y) {
+static &FloatTensor lora_logits_(&LoraMlp l, &FloatTensor x) { return l.forward(x); }
+static &FloatTensor qlora_loss_(&QLoraMlp q, &FloatTensor x, &FloatTensor y) {
     return tensor_cross_entropy_loss(q.forward(x), y);
 }
-static &FloatTensor qlora_logits_(&QLoraMlp q, const &FloatTensor x) { return q.forward(x); }
+static &FloatTensor qlora_logits_(&QLoraMlp q, &FloatTensor x) { return q.forward(x); }
 
 // Task A: moons. Task B: the same points, rotated 90 degrees, with the
 // labels swapped -- a new task the frozen base gets wrong.

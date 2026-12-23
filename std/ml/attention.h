@@ -101,7 +101,7 @@ int attention_set_fused(int on);
 // ([headDim,headDim]) instead of the full [seqLen,kvLen] score matrix:
 //   out_i = (phi(Q_i) . sum_j phi(K_j) (x) V_j) / (phi(Q_i) . sum_j phi(K_j))
 // Q: [seqLen,headDim], K/V: [kvLen,headDim] -> result: [seqLen,headDim].
-&FloatTensor linear_attention_forward(const &FloatTensor Q, const &FloatTensor K, const &FloatTensor V);
+&FloatTensor linear_attention_forward(&FloatTensor Q, &FloatTensor K, const &FloatTensor V);
 
 // ── Flash attention ──────────────────────────────────────────────────────────
 // Tiled, online-softmax attention (Dao et al.): processes K/V in blocks

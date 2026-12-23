@@ -256,7 +256,7 @@ void t_writers_varint() {
 }
 
 // The object member 'k' (the object itself when missing — the asserts then fail).
-static &Value fld(const &Value o, const &char k) {
+static &Value fld(&Value o, const &char k) {
     ?&Value r = o.object_get(k);
     match (r) { case some(x): { return x; } case null: { } }
     return o;

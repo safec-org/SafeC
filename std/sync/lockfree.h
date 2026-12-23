@@ -115,7 +115,7 @@ void LFQueue::destroy() { self.drop(); }
 generic<T>
 void LFQueue::drop() {
     if (self.owned && self.buffer.len != 0UL) { unsafe { dealloc(self.buffer.ptr); } }
-    self.buffer = self.buffer[0..0];
+    unsafe { self.buffer = ((T*)0)[0..0]; }
     self.cap = 0UL;
 }
 

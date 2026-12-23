@@ -593,6 +593,7 @@ struct MatchArm {
 struct MatchStmt : Stmt {
     ExprPtr               subject;
     std::vector<MatchArm> arms;
+    bool exhaustive = false;   // set by Sema: some arm always runs
     MatchStmt(ExprPtr s, std::vector<MatchArm> a, SourceLocation l)
         : Stmt(StmtKind::Match, l), subject(std::move(s)), arms(std::move(a)) {}
 };
@@ -621,6 +622,7 @@ struct SwitchCase {
 struct SwitchStmt : Stmt {
     ExprPtr                 controlling;
     std::vector<SwitchCase> cases;
+    bool exhaustive = false;   // set by Sema: 'default', or every enumerator
     SwitchStmt(ExprPtr c, std::vector<SwitchCase> cs, SourceLocation l)
         : Stmt(StmtKind::Switch, l), controlling(std::move(c)), cases(std::move(cs)) {}
 };

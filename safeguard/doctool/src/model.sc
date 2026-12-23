@@ -309,7 +309,7 @@ int crate_load(&Crate c, const &char config_path) {
     ensure_module(c, &empty);
 
     // Files: modules (headers, or every file without any) and source pages.
-    &Value files = util_vget(&doc, "files", &doc);
+    const &Value files = util_vget(&doc, "files", &doc);
     int has_headers = 0;
     for (unsigned long i = 0UL; i < files.array_len(); i = i + 1UL) {
         if (util_vbool(files.array_at(i), "header")) { has_headers = 1; }
@@ -339,8 +339,8 @@ int crate_load(&Crate c, const &char config_path) {
 
     // Local items first (their names win), then other crates' for links.
     struct Value no_externs = Value::object();
-    &Value externs = util_vget(&c.cfg, "externs", &no_externs);
-    &Value items = util_vget(&doc, "items", &doc);
+    const &Value externs = util_vget(&c.cfg, "externs", &no_externs);
+    const &Value items = util_vget(&doc, "items", &doc);
     for (int pass = 0; pass < 2; pass = pass + 1) {
         for (unsigned long i = 0UL; i < items.array_len(); i = i + 1UL) {
             &Value it = items.array_at(i);

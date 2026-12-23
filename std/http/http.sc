@@ -115,6 +115,8 @@ extern void freeaddrinfo(AddrInfo_* res);
 extern int getsockname(unsigned long long fd, unsigned char* addr, int* len);
 extern int getpeername(unsigned long long fd, unsigned char* addr, int* len);
 extern int shutdown(unsigned long long fd, int how);
+struct HttpOverlapped_ { char opaque_; };
+extern int CancelIoEx(unsigned long long handle, HttpOverlapped_* which);   // null: all of the handle's I/O
 static int sock_name_(int fd, unsigned char* sa, int peer) {
     int len = 16;
     unsafe {
@@ -1791,16 +1793,30 @@ struct HttpServerShared_ {
     int running;           // worker threads alive
     int serving;           // serve() between start and return
     unsigned long long mtx;
-    int* activeFds;        // per worker: the connection it is serving, or -1
+    int* activeFds;        // per worker: the connection it is serving, or -1;
+                           // then per worker: 1 while it reads a request (Windows)
     unsigned long long* tids;
     int has_tls;           // HTTPS: every connection starts with acceptor.accept()
     struct TlsAcceptor acceptor;
 };
 
+// Windows: a read-side shutdown() doesn't wake a recv() that is already
+// blocked, so stop() has to cancel it. It may only do that while the worker
+// reads: cancelling a send would cut a response off.
+static void http_set_reading_(struct HttpServerShared_* sh, int worker, int on) {
+#ifdef _WIN32
+    unsafe {
+        mutex_lock(&sh->mtx);
+        sh->activeFds[sh->cfg.threads + worker] = on;
+        mutex_unlock(&sh->mtx);
+    }
+#endif
+}
+
 // Serves requests on one accepted connection until it closes, the client
 // or the config asks for close, the idle timeout passes, or the server
 // stops. Closes fd unless a handler detached it.
-static void http_serve_conn_(struct HttpServerShared_* sh, int fd) {
+static void http_serve_conn_(struct HttpServerShared_* sh, int fd, int worker) {
     struct HttpServerConfig cfg;
     unsafe { cfg = sh->cfg; }
     struct HttpConn conn;
@@ -1850,7 +1866,9 @@ static void http_serve_conn_(struct HttpServerShared_* sh, int fd) {
         }
         struct HttpRequest req = HttpRequest::new("", "");
         struct HttpReqInfo_ info;
+        http_set_reading_(sh, worker, 1);
         int rc = http_read_request_(&in, &cfg, &s, &req, &info);
+        http_set_reading_(sh, worker, 0);
         if (conn.request_index > 0UL) { sock_set_io_timeout(fd, cfg.io_timeout_ms); }
         if (rc == HTTP_READ_CLOSED_) { req.free(); break; }
         if (rc == HTTP_READ_ERROR_) {
@@ -1922,9 +1940,10 @@ static ?&HttpWorkerArg_ http_server_worker_(?&HttpWorkerArg_ argPtr) {
         unsafe {
             mutex_lock(&sh->mtx);
             sh->activeFds[idx] = clientFd;
+            sh->activeFds[sh->cfg.threads + idx] = 1;   // a TLS handshake may be cancelled too
             mutex_unlock(&sh->mtx);
         }
-        http_serve_conn_(sh, clientFd);
+        http_serve_conn_(sh, clientFd, idx);
         unsafe {
             mutex_lock(&sh->mtx);
             sh->activeFds[idx] = -1;
@@ -1968,11 +1987,11 @@ struct HttpServer HttpServer::bind(const &HttpServerConfig cfg, ?&int ok) {
                 sh->running = 0;
                 sh->serving = 0;
                 mutex_init(&sh->mtx);
-                sh->activeFds = (int*)alloc_raw_(checked_mul_size((unsigned long)cfg.threads, sizeof(int)));
+                sh->activeFds = (int*)alloc_raw_(checked_mul_size((unsigned long)cfg.threads, 2UL * sizeof(int)));
                 sh->tids = (unsigned long long*)alloc_zeroed_raw_(
                     checked_mul_size((unsigned long)cfg.threads, sizeof(unsigned long long)));
                 int i = 0;
-                while (i < cfg.threads) { sh->activeFds[i] = -1; i = i + 1; }
+                while (i < cfg.threads) { sh->activeFds[i] = -1; sh->activeFds[cfg.threads + i] = 0; i = i + 1; }
                 sh->has_tls = 0;
                 srv.shared_ = (?&Erased)sh;
                 match (cfg.tls) {
@@ -2135,7 +2154,14 @@ void HttpServer::stop() {
         int i = 0;
         unsigned long long me = thread_self();
         while (i < n) {
-            if (sh->activeFds[i] >= 0) { sock_shutdown_(sh->activeFds[i], HTTP_SHUT_RD_); }
+            if (sh->activeFds[i] >= 0) {
+                sock_shutdown_(sh->activeFds[i], HTTP_SHUT_RD_);
+#ifdef _WIN32
+                if (sh->activeFds[n + i] != 0) {
+                    CancelIoEx((unsigned long long)sh->activeFds[i], (HttpOverlapped_*)0);
+                }
+#endif
+            }
             if (sh->tids[i] == me) { fromWorker = 1; }
             i = i + 1;
         }

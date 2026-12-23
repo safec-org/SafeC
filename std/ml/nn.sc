@@ -558,7 +558,7 @@ static void nn_loss_backward_(&FloatTensor selfPtr) {
     }
 }
 
-static &FloatTensor nn_loss_(const &FloatTensor x, const &FloatTensor t, int kind, float k) {
+static &FloatTensor nn_loss_(&FloatTensor x, &FloatTensor t, int kind, float k) {
     unsafe { tensor_host_raw_((FloatTensor*)x); tensor_host_raw_((FloatTensor*)t); }
     &FloatTensor out = nn_alloc1_(1UL);
     &FloatTensor aux = nn_alloc1_(2UL);
@@ -611,17 +611,17 @@ static &FloatTensor nn_loss_(const &FloatTensor x, const &FloatTensor t, int kin
     return out;
 }
 
-&FloatTensor tensor_huber_loss(const &FloatTensor pred, const &FloatTensor target, float delta) {
+&FloatTensor tensor_huber_loss(&FloatTensor pred, &FloatTensor target, float delta) {
     match (tdev_loss_(pred, target, 2, delta)) { case some(o): { return o; } case null: { } }
     return nn_loss_(pred, target, NN_L_HUBER, delta);
 }
 
-&FloatTensor tensor_bce_logits_loss(const &FloatTensor logits, const &FloatTensor target) {
+&FloatTensor tensor_bce_logits_loss(&FloatTensor logits, &FloatTensor target) {
     match (tdev_loss_(logits, target, 1, (float)0.0)) { case some(o): { return o; } case null: { } }
     return nn_loss_(logits, target, NN_L_BCE, (float)0.0);
 }
 
-&FloatTensor tensor_cross_entropy_loss(const &FloatTensor logits, const &FloatTensor labels) {
+&FloatTensor tensor_cross_entropy_loss(&FloatTensor logits, &FloatTensor labels) {
     match (tdev_loss_(logits, labels, 0, (float)0.0)) { case some(o): { return o; } case null: { } }
     return nn_loss_(logits, labels, NN_L_CE, (float)0.0);
 }

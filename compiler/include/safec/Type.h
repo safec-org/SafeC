@@ -226,7 +226,6 @@ struct StructType : Type {
     bool                   isDefined = false;   // forward-declared?
     bool                   isPacked  = false;   // packed: no alignment padding
     bool                   isTaggedUnion = false; // true for union decls (tag + payload)
-    int                    maxPayloadSize = 0;    // max(sizeof each variant) in bytes
     // Non-empty only for an *unresolved* reference to a generic struct
     // template, e.g. 'struct Box<int>' parses to a StructType named "Box"
     // with typeArgs=[int] — Sema::resolveType monomorphizes it (see

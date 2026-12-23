@@ -28,6 +28,8 @@ private:
 
     // Lexing sub-routines
     Token lexNumber();
+    char  octalEscape(char first);
+    bool  afterOperand(size_t back = 1) const;
     Token lexString();
     Token lexChar();
     Token lexIdOrKeyword();
