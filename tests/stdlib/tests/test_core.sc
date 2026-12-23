@@ -532,7 +532,9 @@ void t_env() {
         long long c0 = sys_cpu_time_ns();
         ASSERT_TRUE(c0 >= 0LL);
         volatile long long spin = 0LL;
-        while (spin < 2000000LL) { spin = spin + 1LL; }
+        // Busy until it advances: Windows counts CPU time in 15.6 ms ticks.
+        long long spin0 = sys_monotonic_ns();
+        while (sys_cpu_time_ns() <= c0 && sys_monotonic_ns() - spin0 < 2000000000LL) { spin = spin + 1LL; }
         ASSERT_TRUE(sys_cpu_time_ns() > c0);
         long long m0 = sys_monotonic_ns();
         time_sleep_ns(1500000LL);
