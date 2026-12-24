@@ -467,7 +467,8 @@ jobs:
   # first run sees what a user without one does; then a project is built in
   # each shell the installer sets up. (macOS: a step of the macos job.)
   install-sh:
-    runs-on: ubuntu-latest
+    # Not -latest: from 26.04 its clang is new enough. 24.04 has clang 18.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       GITHUB_TOKEN: ${{ github.token }}   # the API's anonymous limit is per IP
