@@ -1,0 +1,24 @@
+# The clang, lld (wasm-ld) and LLVM tools the Intel macOS release job runs, with
+# everything they depend on: conda-forge's osx-64 packages, pinned by SHA-256.
+# Installed by install-llvm-tools-macos.sh. To regenerate, for a new version:
+#   CONDA_OVERRIDE_OSX=15.0 micromamba create -p env --platform osx-64 \
+#     --override-channels -c conda-forge clang-21=21.1.8 lld=21.1.8 llvm-tools=21.1.8 ninja
+# and list each env/conda-meta/*.json's "url" and "sha256".
+@EXPLICIT
+https://conda.anaconda.org/conda-forge/osx-64/clang-21-21.1.8-default_haae3e20_8.conda#sha256:29dabd3c010bfbd62742da7a1532dd78a4d69c80dcadeabc884fe0bd4c4fc3b8
+https://conda.anaconda.org/conda-forge/osx-64/compiler-rt21-21.1.8-h8c1e6b9_2.conda#sha256:7120ffa3f3a4e54b685235034573ba4045ec236c6c768db4cc3bee095578e06e
+https://conda.anaconda.org/conda-forge/noarch/compiler-rt21_osx-64-21.1.8-h8d5f570_2.conda#sha256:259c849b2f86f6d7d5c26d01905fd1f0f83fdfdfc9efa4599947a8574f56b189
+https://conda.anaconda.org/conda-forge/osx-64/icu-79.1-py314h75928e5_0.conda#sha256:7fa4934226d42b1afb09734dc6269b1e03d15693568fbdc672e95e67e3bb24b9
+https://conda.anaconda.org/conda-forge/osx-64/libclang-cpp21.1-21.1.8-default_haae3e20_8.conda#sha256:524cffa4e034bdd921623ff4b9f2779212c887005ea3b01502d23a21001670e1
+https://conda.anaconda.org/conda-forge/osx-64/libcxx-23.1.7-h88b51c2_0.conda#sha256:6c6399d61bc61263ef82a345d2672e3a03745d94d2d5dea3e3a1df2e3baae772
+https://conda.anaconda.org/conda-forge/osx-64/libiconv-1.18-h4ae439b_3.conda#sha256:2389e03a58ed0f5e8f2469eb4d4ba80d0af378b38854ae5eee65e5b641244082
+https://conda.anaconda.org/conda-forge/osx-64/libllvm21-21.1.8-h9b69357_2.conda#sha256:d7846de339f6d20c2b2e8497f50d6586458a9225ec10dbcac9d7486b48871e67
+https://conda.anaconda.org/conda-forge/osx-64/liblzma-5.8.5-ha1762fc_0.conda#sha256:f3239ace7b17f953b8e736d20e3c0f6ca6cd560bbcd75f9f37c96c9c4b97ff4f
+https://conda.anaconda.org/conda-forge/osx-64/libxml2-16-2.15.4-h80a421c_2.conda#sha256:5aec985f2a46eee0293a8dcfb0432d2b52962cf713341268e838dc50a915eba6
+https://conda.anaconda.org/conda-forge/osx-64/libxml2-2.15.4-h10ed765_2.conda#sha256:3acf83af93c57310487df479618bc0ba9ea6a9cd028f43081a4293aff00e1012
+https://conda.anaconda.org/conda-forge/osx-64/libzlib-1.3.2-ha1762fc_4.conda#sha256:6251fd09aed83011533d5ad3aa5ea3734a4f6bf930284129bc95c7963cb45e05
+https://conda.anaconda.org/conda-forge/osx-64/lld-21.1.8-h67e1d63_3.conda#sha256:2782b01fbf2e5d7258558226b837d82a18a9257d5ffc444414000a26102e8bd7
+https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-21-21.1.8-hcb0ae90_2.conda#sha256:cf5eab0f096090b2c165996a5fa6a1e27d4f6fe75d0db62fa9b388a58c1713ae
+https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-21.1.8-h8c1e6b9_2.conda#sha256:4c2d1ee82479c7fce2b6e01376ec83246691bf008258b77f03c8710fcb7da200
+https://conda.anaconda.org/conda-forge/osx-64/ninja-1.13.2-hebe015c_1.conda#sha256:c26058f38190a758906a0a0200a86a24a904e61ba5e04ee2e36325c84eac93f8
+https://conda.anaconda.org/conda-forge/osx-64/zstd-1.6.0-h7710f1d_0.conda#sha256:d56bf285212f994bd5a5dada92a97a417b4f8c5effdf0e4039c54ad6d57b6b06

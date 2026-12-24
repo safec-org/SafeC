@@ -117,13 +117,20 @@ jobs:
           repository: safec-org/sc-language-server
           path: sc-language-server
 
-      - name: Install LLVM
+      - name: Install LLVM (Homebrew)
+        if: matrix.arch == 'arm64'
         # Homebrew's clang (any current one is >= this project's minimum) is
         # what the smoke test and the std prebuilt compile safec's IR with.
         # Its libraries are built for the runner's macOS, so safec links
         # the ones build-llvm.sh builds for 11.0 instead (next steps).
         # lld: wasm-ld, for safec-doc's wasm32 search client (package.sh).
         run: brew install llvm lld ninja
+
+      - name: Install LLVM (Intel)
+        if: matrix.arch == 'x86_64'
+        # The same tools, prebuilt: Homebrew has no llvm or lld bottle for
+        # Intel Macs and would compile both from source on every run.
+        run: bash SafeC/.github/scripts/install-llvm-tools-macos.sh "$RUNNER_TEMP/llvm-tools"
 
       - name: Cache LLVM libraries (macOS 11.0)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
