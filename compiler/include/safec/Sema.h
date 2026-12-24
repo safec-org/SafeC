@@ -174,6 +174,8 @@ private:
     // inferred from the initializer.
     TypePtr checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy);
     std::string whyNotAnObject(const TypePtr &t) const;
+    void requireSizedPointee(const TypePtr &ptr, SourceLocation loc);
+    void checkThreadFn(const Expr &e, const TypePtr &t, const char *what);
     void checkStructLayouts();
     void checkCondition(const Expr &e, const TypePtr &t);
     void checkComparable(BinaryExpr &e, const TypePtr &a, const TypePtr &b);

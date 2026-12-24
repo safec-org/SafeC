@@ -686,6 +686,13 @@ std::string Sema::whyNotAnObject(const TypePtr &t) const {
     switch (t->kind) {
     case TypeKind::Void: return "has type 'void'";
     case TypeKind::Array:    return whyNotAnObject(static_cast<ArrayType &>(*t).element);
+    case TypeKind::Vector: {
+        auto &el = static_cast<VectorType &>(*t).element;
+        if (auto w = whyNotAnObject(el); !w.empty()) return w;
+        if (el && !el->isError() && el->kind != TypeKind::Generic && !el->isArithmetic() && !el->isBool())
+            return "is a vector of '" + el->str() + "', which is not a numeric type";
+        return "";
+    }
     case TypeKind::Optional: return whyNotAnObject(static_cast<OptionalType &>(*t).inner);
     case TypeKind::Newtype:  return whyNotAnObject(static_cast<NewtypeType &>(*t).base);
     case TypeKind::Tuple:
@@ -715,6 +722,18 @@ std::string Sema::whyNotAnObject(const TypePtr &t) const {
     }
     default: return "";
     }
+}
+
+// Indexing, stepping or loading through a pointer needs the size of what it
+// points to. ('void*' steps by bytes.)
+void Sema::requireSizedPointee(const TypePtr &ptr, SourceLocation loc) {
+    if (!ptr) return;
+    TypePtr base;
+    if (ptr->kind == TypeKind::Pointer) base = static_cast<PointerType &>(*ptr).base;
+    else if (ptr->kind == TypeKind::Reference) base = static_cast<ReferenceType &>(*ptr).base;
+    if (!base || base->isVoid()) return;
+    if (auto why = whyNotAnObject(base); !why.empty())
+        diag_.error(loc, "what '" + ptr->str() + "' points to " + why);
 }
 
 // Fields must have object types, and a struct can't contain itself by value:
@@ -1178,6 +1197,17 @@ void Sema::collectFunction(FunctionDecl &fn) {
     // runtime defining malloc/free/...): calling them in freestanding mode
     // is not a missing-runtime hazard.
     if (fn.body && fn.namespaceName.empty()) providedFns_.insert(fn.name);
+    // 'T... args' takes any number of arguments, one type each: T must be a
+    // pack too ('generic<T...>').
+    for (auto &p : fn.params) {
+        if (!p.isPack) continue;
+        bool isPackType = false;
+        for (auto &gp : fn.genericParams)
+            if (gp.isPack && p.type && p.type->str() == gp.name) isPackType = true;
+        if (!isPackType)
+            diag_.error(fn.loc, "'" + (p.type ? p.type->str() : std::string("?")) + "... " + p.name +
+                        "' in '" + fn.name + "' is not a parameter pack: declare its type with 'generic<T...>'");
+    }
     // Method support (OBJECT.md §4): T::m(P...) → T_m(T* self, P...)
     if (fn.isMethod) {
         // 'Alias::m' with Alias a typedef of a struct (or of one instance of
@@ -3313,6 +3343,7 @@ TypePtr Sema::checkUnary(UnaryExpr &e) {
         return operandTy;
     case UnaryOp::PreInc: case UnaryOp::PreDec:
     case UnaryOp::PostInc: case UnaryOp::PostDec:
+        if (operandTy->kind == TypeKind::Pointer) requireSizedPointee(operandTy, e.loc);
         if (!operandTy->isArithmetic() && operandTy->kind != TypeKind::Pointer)
             diag_.error(e.loc, "++ / -- requires numeric or pointer type");
         else if (operandTy->kind == TypeKind::Pointer && !inUnsafeScope())
@@ -3668,6 +3699,7 @@ TypePtr Sema::checkBinary(BinaryExpr &e) {
                 }
                 if (!inUnsafeScope())
                     diag_.error(e.loc, "raw pointer arithmetic requires 'unsafe' block");
+                requireSizedPointee(lp ? lhsTy : rhsTy, e.loc);
                 // 'p - q' is the element distance (C's ptrdiff_t), not a pointer.
                 if (e.op == BinaryOp::Sub && lhsTy->kind == TypeKind::Pointer &&
                     rhsTy->kind == TypeKind::Pointer)
@@ -3907,23 +3939,19 @@ void Sema::checkThreadArg(Expr &arg, const TypePtr &argTy, bool scoped, const ch
                              why);
 }
 
-TypePtr Sema::checkSpawn(SpawnExpr &e) {
-    // Check the function expression — must be &static reference to a function
-    TypePtr fnTy = checkExpr(*e.fnExpr);
-    if (fnTy && !fnTy->isError()) {
-        bool valid = false;
-        if (fnTy->kind == TypeKind::Reference) {
-            auto &ref = static_cast<ReferenceType &>(*fnTy);
-            if (ref.region == Region::Static && ref.base &&
-                ref.base->kind == TypeKind::Function)
-                valid = true;
-        }
-        if (!valid) {
-            diag_.error(e.fnExpr->loc,
-                "spawn requires &static function reference, got '" +
-                fnTy->str() + "'");
-        }
+// What a thread runs: a '&static' reference to a function.
+void Sema::checkThreadFn(const Expr &e, const TypePtr &t, const char *what) {
+    if (!t || t->isError()) return;
+    if (t->kind == TypeKind::Reference) {
+        auto &ref = static_cast<ReferenceType &>(*t);
+        if (ref.region == Region::Static && ref.base && ref.base->kind == TypeKind::Function) return;
     }
+    diag_.error(e.loc, std::string(what) + " requires &static function reference, got '" + t->str() + "'");
+}
+
+TypePtr Sema::checkSpawn(SpawnExpr &e) {
+    TypePtr fnTy = checkExpr(*e.fnExpr);
+    checkThreadFn(*e.fnExpr, fnTy, "spawn");
     // Check the argument expression
     TypePtr argTy = checkExpr(*e.argExpr);
     checkThreadArg(*e.argExpr, argTy, /*scoped=*/false, "spawn");
@@ -4722,6 +4750,7 @@ TypePtr Sema::checkCall(CallExpr &e) {
                 diag_.error(e.loc, "spawn_scoped expects 2 arguments (function, arg)");
             for (size_t i = 0; i < e.args.size(); ++i) {
                 TypePtr argTy = checkExpr(*e.args[i]);
+                if (i == 0) checkThreadFn(*e.args[i], argTy, "spawn_scoped");
                 if (i == 1) checkThreadArg(*e.args[i], argTy, /*scoped=*/true, "spawn_scoped");
             }
             e.type = makeInt(64, true);
@@ -5156,6 +5185,7 @@ TypePtr Sema::checkSubscript(SubscriptExpr &e) {
     if (baseTy->kind == TypeKind::Pointer) {
         if (!inUnsafeScope())
             diag_.error(e.loc, "pointer subscript requires 'unsafe' block");
+        requireSizedPointee(baseTy, e.loc);
         e.isLValue = true;
         return static_cast<PointerType &>(*baseTy).base;
     }
@@ -5178,6 +5208,7 @@ TypePtr Sema::checkSubscript(SubscriptExpr &e) {
         // check against, unlike a real array or slice.
         if (!inUnsafeScope())
             diag_.error(e.loc, "reference subscript requires 'unsafe' block");
+        requireSizedPointee(baseTy, e.loc);
         e.isLValue = rt.mut;
         return rt.base;
     }
@@ -5548,6 +5579,7 @@ TypePtr Sema::checkAssign(AssignExpr &e) {
     // by the element size); 'unsafe' only, like 'p + n'.
     bool ptrStep = lhsTy->kind == TypeKind::Pointer && rhsTy->isInteger() &&
                    (e.op == AssignOp::AddAssign || e.op == AssignOp::SubAssign);
+    if (ptrStep) requireSizedPointee(lhsTy, e.loc);
     if (ptrStep && !inUnsafeScope())
         diag_.error(e.loc, "raw pointer arithmetic requires 'unsafe' block");
 
