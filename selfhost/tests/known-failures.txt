@@ -48,7 +48,6 @@ ctests/literals/unsized_compound_nested.sc
 ctests/slices/vla.sc
 # checks scc doesn't have yet (SUBSET.md, "Not supported")
 ctests/checks/constants_err.sc
-ctests/checks/literals_err.sc
 ctests/checks/missing_return_err.sc
 ctests/consts/const_writes_err.sc
 ctests/lifetimes/container_slices_err.sc
