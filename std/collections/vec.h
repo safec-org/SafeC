@@ -248,6 +248,7 @@ void Vec::clear() {
         unsigned long i = 0UL;
         while (i < self.len) { unsafe { drop(self.data[i]); } i = i + 1UL; }
     }
+    elements_gone_(self.data);
     self.len = 0UL;
 }
 
