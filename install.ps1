@@ -53,6 +53,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "safec-org/SafeC"
+# Saved as SAFEC_HOME, so absolute and without a '~'.
+$Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
 # The release binaries are built against LLVM 21 (see
 # .github/workflows/release.yml); an older clang can't read safec's IR.
 $MinClang = 21

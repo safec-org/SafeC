@@ -94,6 +94,10 @@ $r = Run { & $Installer -Prefix $p -Std core,collections -SkipEnv }
 Check "-Std core,collections" (-not $r.Threw -and (Units $p) -eq "collections core") "$($r.Out)`n$(Units $p)"
 $r = Run { & $Installer -Prefix $p -Std +ml,gui -SkipEnv }
 Check "-Std +ml,gui adds them" (-not $r.Threw -and (Units $p) -eq "collections core gui ml") "$($r.Out)`n$(Units $p)"
+Push-Location $work
+$r = Run { & $Installer -Prefix sub/relative -Std core -SkipEnv }
+Pop-Location
+Check "-Prefix relative/dir is made absolute" (-not $r.Threw -and $r.Out -match "SAFEC_HOME +$([regex]::Escape((Join-Path $work 'sub')))" -and (Units "$work/sub/relative") -eq "core") $r.Out
 $text = [IO.File]::ReadAllText($Installer)
 $p = Join-Path $work "block"
 $r = Run { & ([scriptblock]::Create($text)) -Prefix $p -Version $tag -Std core -SkipEnv }
