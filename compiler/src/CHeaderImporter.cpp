@@ -146,6 +146,28 @@ static bool hasUnsupportedType(const std::string &qt) {
     // typedefs) — SafeC only understands the '_Atomic T' qualifier form used
     // directly in source, not this macro-call spelling.
     if (qt.find("_Atomic(") != std::string::npos) return true;
+    // SIMD vector types: '__attribute__((neon_vector_type(4))) float',
+    // '__attribute__((__vector_size__(16))) float', Arm's scalable
+    // '__SVFloat32_t', and functions with the vector calling convention.
+    // glibc's <math.h> declares vector math functions with them on arm64.
+    // cleanType drops attributes, which would leave a plain 'float'.
+    if (qt.find("vector_type") != std::string::npos) return true;
+    if (qt.find("vector_size") != std::string::npos) return true;
+    if (qt.find("vector_pcs")  != std::string::npos) return true;
+    if (qt.find("__SV")        != std::string::npos) return true;
+    return false;
+}
+
+// Returns true if 'qt' names one of 'names' as a whole identifier.
+static bool mentionsAny(const std::string &qt, const std::unordered_set<std::string> &names) {
+    if (names.empty()) return false;
+    auto isIdentCh = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    for (size_t i = 0; i < qt.size();) {
+        if (!isIdentCh(qt[i])) { ++i; continue; }
+        size_t start = i;
+        while (i < qt.size() && isIdentCh(qt[i])) ++i;
+        if (names.count(qt.substr(start, i - start))) return true;
+    }
     return false;
 }
 
@@ -273,6 +295,9 @@ std::string CHeaderImporter::buildDeclarations(const std::string &jsonText) {
 
     // Track what we have already emitted to suppress duplicates.
     std::unordered_set<std::string> emittedNames;
+    // Typedefs left out because SafeC has no such type; what uses them is
+    // left out too.
+    std::unordered_set<std::string> unsupportedNames;
     // Track struct names we have forward-declared.
     std::unordered_set<std::string> forwardedStructs;
 
@@ -318,10 +343,12 @@ std::string CHeaderImporter::buildDeclarations(const std::string &jsonText) {
         if (underlying.find('[') != std::string::npos) continue;
 
         // Skip types that SafeC does not support.
-        if (hasUnsupportedType(underlying)) continue;
-
-        // Skip __int128 — not a SafeC primitive type.
-        if (underlying.find("__int128") != std::string::npos) continue;
+        // __int128 is not a SafeC primitive type either.
+        if (hasUnsupportedType(underlying) || mentionsAny(underlying, unsupportedNames) ||
+            underlying.find("__int128") != std::string::npos) {
+            unsupportedNames.insert(name);
+            continue;
+        }
 
         std::string cleaned = cleanType(underlying);
         if (cleaned.empty()) continue;
@@ -373,7 +400,7 @@ std::string CHeaderImporter::buildDeclarations(const std::string &jsonText) {
 
         std::string fnTy = fnQualType->str();
         if (hasFunctionPointer(fnTy)) continue;
-        if (hasUnsupportedType(fnTy))  continue;
+        if (hasUnsupportedType(fnTy) || mentionsAny(fnTy, unsupportedNames)) continue;
 
         std::string retType = cleanType(extractReturnType(fnTy));
         if (retType.empty()) continue;
