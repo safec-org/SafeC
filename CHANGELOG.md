@@ -95,6 +95,8 @@ release tags.
 
 ### Fixed
 
+- A constant cast of a floating-point number from 2^63 up to `unsigned long`
+  (`(unsigned long)1e19`) gave the wrong value.
 - **`spawn_scoped` joins each thread it started exactly once.** One in a
   branch that wasn't taken joined an uninitialized handle; in a loop only
   the last thread was joined; and `join(h)` was followed by a second join of

@@ -1518,11 +1518,12 @@ void const_error(int e) {
     error_node(e);
 }
 
-// the integer part of the double with bit pattern b (|value| < 2^63)
+// the integer part of the double with bit pattern b; from 2^63 up as the bits
+// of an unsigned long, and past 2^64 (undefined in C) the largest long
 long f64_bits_trunc(long b) {
     long ex = ((b >> 52) & 2047L) - 1023L;
     if (ex < 0L) { return 0L; }
-    if (ex > 62L) { return 0L; }
+    if (ex > 63L) { return 9223372036854775807L; }
     long m = (b & 4503599627370495L) | 4503599627370496L;
     long v = 0L;
     if (ex >= 52L) { v = m << (ex - 52L); } else { v = m >> (52L - ex); }
