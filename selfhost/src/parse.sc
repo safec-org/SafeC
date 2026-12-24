@@ -349,7 +349,10 @@ int parse_array_suffix(int base) {
         int n = -1;
         if (cur() != T_RBRACKET) {
             int e = parse_ternary();
-            if (const_fold(e) == 1) { n = (int)g_fold; }
+            if (const_fold(e) == 1) {
+                n = (int)g_fold;
+                if (g_fold < 0) { msg_reset(); msg_lit("array size must not be negative"); error_node(e); n = 1; }
+            }
             else { n = -10 - e; }   // resolved by sema
         }
         expect_msg(T_RBRACKET, "expected ']'");

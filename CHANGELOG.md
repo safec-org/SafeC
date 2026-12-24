@@ -7,6 +7,17 @@ release tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An array variable with no size is an error at its declaration**: `int a[];`
+  as a local, a `static` local or a global, and with an initializer that gives
+  no size (`int a[] = {};`, `int a[] = other;`). It was a null pointer, so
+  indexing it crashed the program and slicing it (`a[0..2]`) crashed the
+  compiler. C's tentative definition (`int a[];` at file scope, one element)
+  is an error too: give it a size, or declare it `extern`. scc reports the
+  same. Found by the fuzzer.
+- scc rejects a negative array size (`int a[-3];`), as safec does.
+
 ## [1.0.0-beta-8] - 2026-12-24
 
 ### Breaking
