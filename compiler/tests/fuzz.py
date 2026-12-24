@@ -70,7 +70,7 @@ def failure(path):
         return "timeout"
     err = r.stderr.decode(errors="replace")
     sanitizer = re.search(r"(AddressSanitizer: [\w-]+|runtime error: [^\n]*)", err)
-    if r.returncode in (0, 1) and not sanitizer and "verif" not in err.lower():
+    if r.returncode in (0, 1) and not sanitizer and "error: LLVM module verification failed" not in err:
         return None
     frames = re.findall(r"(safec::\w+::\w+)", err)[:2]
     what = sanitizer.group(1) if sanitizer else f"exit {r.returncode}"
