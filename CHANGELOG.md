@@ -7,6 +7,8 @@ release tags.
 
 ## [Unreleased]
 
+## [1.0.0-beta-8] - 2026-12-24
+
 ### Breaking
 
 - **A `spawn_scoped` thread is joined at the end of its block**, and wherever
@@ -56,7 +58,6 @@ release tags.
 - `std/ml`: functions that record their inputs in the autograd graph
   (`tensor_conv2d`, the losses, `forward()`, ...) take `&FloatTensor`, not
   `const &FloatTensor`, since `backward()` writes the inputs' gradients.
-
 - A function that returns a value must return one on every path (`main`
   excepted). A constant division by zero, a constant shift by the type's
   width or more, a constant array index out of range (`a[1 + 2]`), a
