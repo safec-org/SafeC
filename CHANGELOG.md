@@ -95,6 +95,11 @@ release tags.
 
 ### Fixed
 
+- **`spawn_scoped` checks that its first argument is a function.** Anything
+  else compiled, and the new thread jumped into it.
+- Indexing or stepping a pointer to an undefined type, a `vec` of a
+  non-numeric type, and `T... args` where `T` isn't a pack are reported as
+  errors on their line instead of "LLVM module verification failed".
 - On Linux arm64, the epoll reactor used x86's `struct epoll_event` layout, so
   `std/sched` and `std/async` programs never saw their sockets become ready.
 - `#include <math.h>` failed to parse on Linux arm64. C declarations that use
