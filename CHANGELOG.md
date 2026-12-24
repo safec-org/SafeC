@@ -7,6 +7,16 @@ release tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The installers take the newest release.** Without a version they took the
+  first one GitHub lists, which isn't in date order: v1.0.0-beta-9 was
+  installed after v1.0.0-beta-10 came out the same day.
+- `install.ps1`: runs from a file in Windows PowerShell 5.1 (it didn't parse
+  in Western codepages), `-Std core,collections` works from a PowerShell
+  prompt, an error under `irm ... | iex` no longer closes the terminal, and
+  the install records only its own release, which `-Std +<sections>` reads.
+
 ## [1.0.0-beta-10] - 2026-12-24
 
 ### Breaking

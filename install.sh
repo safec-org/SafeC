@@ -150,8 +150,9 @@ command -v tar  &>/dev/null || die "tar not found — required to extract the re
 # ── Resolve download URL ──────────────────────────────────────────────────────
 if [[ "$VERSION" == "latest" ]]; then
     # /releases/latest is the newest stable release, and a 404 while every
-    # release is a pre-release; /releases lists those too, newest first (the
-    # DOWNLOAD_URL pipeline below takes the first match).
+    # release is a pre-release; /releases lists those too, but not in order
+    # (releases of one day go by tag name, beta-9 before beta-10), so the
+    # DOWNLOAD_URL pipeline below takes the last published one.
     API_URL="https://api.github.com/repos/${REPO}/releases/latest"
     if ! curl -fsSL -o /dev/null "$API_URL" 2>/dev/null; then
         API_URL="https://api.github.com/repos/${REPO}/releases"
@@ -162,7 +163,11 @@ else
 fi
 
 info "Resolving release (${VERSION})..."
-DOWNLOAD_URL="$(curl -fsSL "$API_URL" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" | sed -E 's/.*"(https:[^"]+)"/\1/' | head -1 || true)"
+# Each release's published_at comes before its assets.
+DOWNLOAD_URL="$(curl -fsSL "$API_URL" |
+    grep -oE "\"published_at\": *\"[^\"]*\"|\"browser_download_url\": *\"[^\"]*/${ASSET}\"" |
+    awk -F'"' '$2 == "published_at" { at = $4 } $2 == "browser_download_url" { print at, $4 }' |
+    sort -r | awk 'NR == 1 { print $2 }' || true)"
 [[ -n "$DOWNLOAD_URL" ]] || die "No '${ASSET}' in release '${VERSION}' (not every release has a build for every platform) — check https://github.com/${REPO}/releases"
 ok "Found: ${DOWNLOAD_URL}"
 

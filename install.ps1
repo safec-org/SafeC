@@ -1,11 +1,13 @@
 #Requires -Version 5.1
+# ASCII only: Windows PowerShell 5.1 reads a script file without a BOM in the
+# system's codepage, where the bytes of a dash can end a string.
 <#
 .SYNOPSIS
-    SafeC Install Script — Windows
+    SafeC Install Script - Windows
 
 .DESCRIPTION
     Downloads a prebuilt safec/safeguard/sc-lsp release from GitHub Releases
-    and installs it — no CMake and no build needed. safec and safeguard do
+    and installs it - no CMake and no build needed. safec and safeguard do
     call clang at run time (to compile the LLVM IR safec emits, link, and
     import C headers), so this script also finds a clang >= 21 and points
     SAFEC_CLANG at it, or says how to install one.
@@ -45,7 +47,7 @@
 param(
     [string]$Prefix = "$HOME\safec",
     [string]$Version = "",
-    [string]$Std = "all",
+    [string[]]$Std = "all",
     [switch]$SkipEnv
 )
 
@@ -58,20 +60,23 @@ $MinClang = 21
 function Info($msg)  { Write-Host "[info]  $msg" -ForegroundColor Cyan }
 function Ok($msg)    { Write-Host "[ok]    $msg" -ForegroundColor Green }
 function Warn($msg)  { Write-Host "[warn]  $msg" -ForegroundColor Yellow }
-function Die($msg)   { Write-Host "[error] $msg" -ForegroundColor Red; exit 1 }
+# Not 'exit': under 'irm ... | iex' that closes the user's terminal.
+function Die($msg)   { Write-Host "[error] $msg" -ForegroundColor Red; throw "SafeC install stopped: $msg" }
 
-# Only x86_64 is published today (see .github/workflows/release.yml) — ARM64
+# Only x86_64 is published today (see .github/workflows/release.yml) - ARM64
 # Windows would need its own build job before this script could support it.
 $arch = $env:PROCESSOR_ARCHITECTURE
 if ($arch -ne "AMD64") {
-    Die "No prebuilt release for Windows/$arch yet (only x86_64 is published) — see https://github.com/$Repo/releases"
+    Die "No prebuilt release for Windows/$arch yet (only x86_64 is published) - see https://github.com/$Repo/releases"
 }
 $asset = "safec-windows-x86_64.zip"
 Info "Platform: windows/x86_64 -> $asset"
 
 # -Std: "all", a list of sections, or "+" and sections to add.
-$addStd = $Std.StartsWith("+")
-$stdList = $Std.TrimStart("+")
+# PowerShell passes 'core,collections' as an array, 'powershell -File' as one string.
+$stdArg = $Std -join ","
+$addStd = $stdArg.StartsWith("+")
+$stdList = $stdArg.TrimStart("+")
 if ($stdList -notmatch '^[a-z0-9_,]+$') { Die "-Std: 'all' or comma-separated sections, e.g. -Std core,collections" }
 if ($addStd) {
     if ($stdList -eq "all") { Die "-Std +<sections> takes the sections to add, e.g. -Std +ml,gui" }
@@ -84,10 +89,11 @@ if ($addStd) {
 }
 if (-not $Version) { $Version = "latest" }
 
-# ── Resolve download URL ──────────────────────────────────────────────────────
+# -- Resolve download URL ------------------------------------------------------
 # /releases/latest is the newest stable release, and a 404 while every
-# release is a pre-release; /releases lists those too, newest first, and the
-# first with our asset is taken.
+# release is a pre-release; /releases lists those too, but not in order
+# (releases of one day go by tag name, beta-9 before beta-10), so the last
+# published one with our asset is taken.
 $headers = @{ "User-Agent" = "safec-install-script" }
 if ($Version -eq "latest") {
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
@@ -102,20 +108,22 @@ if ($Version -eq "latest") {
 
 Info "Resolving release ($Version)..."
 try {
-    $releases = @(Invoke-RestMethod -Uri $apiUrl -Headers $headers)
+    # Windows PowerShell returns a JSON array as one object; piping the variable unrolls it.
+    $releases = Invoke-RestMethod -Uri $apiUrl -Headers $headers
 } catch {
     Die "Failed to query GitHub Releases API: $_"
 }
-$release = $releases | Where-Object { $_.assets | Where-Object { $_.name -eq $asset } } | Select-Object -First 1
+$release = $releases | Where-Object { $_.assets | Where-Object { $_.name -eq $asset } } |
+    Sort-Object published_at -Descending | Select-Object -First 1
 $assetInfo = if ($release) { $release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1 }
 if (-not $assetInfo) {
-    Die "Could not find asset '$asset' in release '$Version' — check https://github.com/$Repo/releases"
+    Die "Could not find asset '$asset' in release '$Version' - check https://github.com/$Repo/releases"
 }
 $releaseTag = $release.tag_name
 $downloadUrl = $assetInfo.browser_download_url
 Ok "Found: $downloadUrl"
 
-# ── Download + extract ────────────────────────────────────────────────────────
+# -- Download + extract --------------------------------------------------------
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
 $zipPath = Join-Path $tmpDir $asset
@@ -177,7 +185,7 @@ try {
         Install-Sections
         Ok "Added std sections to ${stdDst}: $($sections -join ' ')"
         Info "Installed std sections: $((Get-ChildItem -Path $stdDst -Filter '*.units' | ForEach-Object { $_.BaseName }) -join ' ')"
-        exit 0
+        return
     }
 
     Info "Extracting to $Prefix..."
@@ -202,7 +210,7 @@ try {
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 }
 
-# ── Check the installed binary starts ─────────────────────────────────────────
+# -- Check the installed binary starts -----------------------------------------
 $binDir = Join-Path $Prefix "bin"
 $safecExe = Join-Path $binDir "safec.exe"
 try {
@@ -213,7 +221,7 @@ try {
     Warn "Installed safec doesn't start: $_"
 }
 
-# ── Find a clang >= $MinClang ──────────────────────────────────────────────────
+# -- Find a clang >= $MinClang --------------------------------------------------
 function Get-ClangMajor($path) {
     try {
         $out = & $path --version 2>$null | Select-Object -First 1
@@ -246,7 +254,7 @@ if ($clangPath) {
     Write-Host "  Then re-run this script, or set SAFEC_CLANG to that clang.exe."
 }
 
-# ── Environment setup ──────────────────────────────────────────────────────────
+# -- Environment setup ----------------------------------------------------------
 if (-not $SkipEnv) {
     [System.Environment]::SetEnvironmentVariable("SAFEC_HOME", $Prefix, "User")
     if ($setClang) {

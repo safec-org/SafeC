@@ -450,3 +450,44 @@ jobs:
           SAFEC: ${{ github.workspace }}/SafeC/compiler/build/safec.exe
           SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard.exe
           SAFEC_HOME: ${{ github.workspace }}/SafeC
+
+  # ── install.ps1 ───────────────────────────────────────────────────────────
+  # The Windows installer, against the newest published release (not this
+  # commit's build), in both PowerShells. The runner's own clang is older
+  # than SafeC needs, so the first two runs see what a user without one does;
+  # then LLVM's installer, which install.ps1 points to, and a real project.
+  install-ps1:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GITHUB_TOKEN: ${{ github.token }}   # the API's anonymous limit is per IP
+    steps:
+      - name: Checkout SafeC
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Windows PowerShell 5.1, clang too old
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\test-install.ps1 -Installer install.ps1
+
+      - name: PowerShell 7, clang too old
+        shell: cmd
+        run: pwsh -NoProfile -File .github\scripts\test-install.ps1 -Installer install.ps1
+
+      - name: Install LLVM 21 with its installer
+        shell: pwsh
+        run: |
+          $v = "21.1.8"
+          curl.exe -fsSL -o "$env:RUNNER_TEMP\llvm.exe" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/LLVM-$v-win64.exe"
+          if ($LASTEXITCODE) { exit 1 }
+          Start-Process -Wait "$env:RUNNER_TEMP\llvm.exe" -ArgumentList "/S"
+          $got = & "$env:ProgramFiles\LLVM\bin\clang.exe" --version | Select-Object -First 1
+          Write-Host $got
+          if ($got -notmatch [regex]::Escape($v)) { Write-Host "::error::LLVM $v was not installed"; exit 1 }
+
+      - name: Windows PowerShell 5.1, build a project
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\test-install.ps1 -Installer install.ps1 -Clang
+
+      - name: PowerShell 7, build a project
+        shell: cmd
+        run: pwsh -NoProfile -File .github\scripts\test-install.ps1 -Installer install.ps1 -Clang
