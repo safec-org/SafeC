@@ -773,7 +773,7 @@ static void mem_init(&MemStream m, unsigned long step) {
 generic<S: Stream>
 int stream_echo(&S s, const &unsigned char src, unsigned long n) {
     unsigned char back[3000];
-    if (!write_all(s, ((const unsigned char*)src)[0..n])) return 0;
+    unsafe { if (!write_all(s, ((const unsigned char*)src)[0..n])) return 0; }
     if (!read_exact(s, back[0..n])) return 0;
     int same;
     unsafe { same = safe_memcmp_raw_((const unsigned char*)&back[0], (const unsigned char*)src, n) == 0; }
@@ -783,7 +783,7 @@ int stream_echo(&S s, const &unsigned char src, unsigned long n) {
 // Any SeekableStream: write, seek back, size, read back from the middle.
 generic<S: SeekableStream>
 int seek_roundtrip(&S s, const &unsigned char src, unsigned long n) {
-    if (!write_all(s, ((const unsigned char*)src)[0..n])) return 0;
+    unsafe { if (!write_all(s, ((const unsigned char*)src)[0..n])) return 0; }
     if (stream_size(s) != (long long)n) return 0;
     if (s.seek(100LL, 0) != 0 || s.tell() != 100LL) return 0;
     unsigned char back[3000];
@@ -797,7 +797,7 @@ int seek_roundtrip(&S s, const &unsigned char src, unsigned long n) {
 // Any Writer + Flusher: all of it written, then flushed.
 generic<W: Writer + Flusher>
 int write_flushed(&W w, const &unsigned char src, unsigned long n) {
-    return write_all(w, ((const unsigned char*)src)[0..n]) && w.flush() == 0;
+    unsafe { return write_all(w, ((const unsigned char*)src)[0..n]) && w.flush() == 0; }
 }
 
 // Lines through BufReader<R>::read_until over any Reader: "line <i>\n" for

@@ -16,6 +16,11 @@ release tags.
   own memory, it was a use after free. Copy the value out first, or take the
   reference again. It holds for a container of your own that calls
   `std::elements_gone_()`.
+- **A generic function's body is checked on its own.** It was checked inside
+  the function that first called it, so a call in an `unsafe { }` block let the
+  body do unsafe things without one of its own, and the body could see the
+  caller's variables. Put `unsafe { }` around the unsafe part of the generic
+  function.
 
 ### Fixed
 

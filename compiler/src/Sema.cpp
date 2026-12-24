@@ -448,6 +448,25 @@ void Sema::pushScope(bool isUnsafe) {
     scopes_.emplace_back(++scopeDepth_, isUnsafe);
 }
 
+// Generic instances are made while the function that needs them is checked:
+// they must not see its variables, be 'unsafe' because it is there, or
+// declare anything in its scopes. Sets those aside while it lives.
+struct Sema::GlobalScopeOnly {
+    Sema &s;
+    std::vector<Scope> callers;
+    explicit GlobalScopeOnly(Sema &sema) : s(sema) {
+        if (s.scopes_.size() < 2) return;
+        auto first = s.scopes_.begin() + 1;
+        callers.assign(std::make_move_iterator(first), std::make_move_iterator(s.scopes_.end()));
+        s.scopes_.erase(first, s.scopes_.end());
+    }
+    ~GlobalScopeOnly() {
+        s.scopes_.insert(s.scopes_.end(), std::make_move_iterator(callers.begin()), std::make_move_iterator(callers.end()));
+    }
+    GlobalScopeOnly(const GlobalScopeOnly &) = delete;
+    GlobalScopeOnly &operator=(const GlobalScopeOnly &) = delete;
+};
+
 void Sema::popScope() {
     untrackScope(scopeDepth_);
     scopes_.pop_back();
@@ -1715,7 +1734,10 @@ TypePtr Sema::instantiateGenericStruct(const std::string &name,
     // declarations, all "just work" unmodified since clone.genericParams
     // is now empty.
     StructDecl *clonePtr = clone.get();
-    collectStruct(*clonePtr);
+    {
+        GlobalScopeOnly outside(*this);   // its methods are for every function
+        collectStruct(*clonePtr);
+    }
     monoStructs_.push_back(std::move(clone));
 
     genericStructCache_[key] = clonePtr->type;
@@ -2243,6 +2265,8 @@ void Sema::checkFunction(FunctionDecl &fn) {
             diag_.error(fn.loc, "the result of '" + fn.name + "' " + why);
             fn.returnType = makeError();
         }
+
+    GlobalScopeOnly outside(*this);
 
     pushScope();
     // Register parameters
