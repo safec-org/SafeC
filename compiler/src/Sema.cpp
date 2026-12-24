@@ -724,6 +724,30 @@ std::string Sema::whyNotAnObject(const TypePtr &t) const {
     }
 }
 
+// An array type with no size ('int[]', 'int[2][]'). A VLA has a size, known
+// at run time only.
+static bool isUnsizedArray(const TypePtr &t) {
+    if (!t) return false;
+    switch (t->kind) {
+    case TypeKind::Array: {
+        auto &at = static_cast<const ArrayType &>(*t);
+        return (at.size == -1 && !at.sizeExpr) || isUnsizedArray(at.element);
+    }
+    case TypeKind::Optional: return isUnsizedArray(static_cast<const OptionalType &>(*t).inner);
+    case TypeKind::Newtype:  return isUnsizedArray(static_cast<const NewtypeType &>(*t).base);
+    default: return false;
+    }
+}
+
+// Defining a variable needs its size: 'int a[];' has storage for no element.
+// 'type' is the declared type, already sized from the initializer if it can be.
+bool Sema::requireSizedVariable(const std::string &name, const TypePtr &type, SourceLocation loc) {
+    if (!isUnsizedArray(type)) return true;
+    diag_.error(loc, "variable '" + name + "' has incomplete type '" + type->str() +
+                     "': give the array a size or a non-empty initializer list");
+    return false;
+}
+
 // Indexing, stepping or loading through a pointer needs the size of what it
 // points to. ('void*' steps by bytes.)
 void Sema::requireSizedPointee(const TypePtr &ptr, SourceLocation loc) {
@@ -2297,9 +2321,10 @@ void Sema::checkGlobalVar(GlobalVarDecl &gv) {
         diag_.error(gv.loc, "variable '" + gv.name + "' " + why);
         gv.type = makeError();
     }
+    bool sized = gv.isExtern || requireSizedVariable(gv.name, gv.type, gv.loc);
     if (gv.init) {
         TypePtr initTy = checkInitializer(gv.init, gv.type);
-        if (!gv.type->isError() && !initTy->isError()) {
+        if (sized && !gv.type->isError() && !initTy->isError()) {
             if (!canImplicitlyConvert(initTy, gv.type) &&
                 !intLiteralFitsType(*gv.init, gv.type) &&
                 !floatLitFitsType(*gv.init, gv.type)) {
@@ -2771,11 +2796,16 @@ void Sema::checkReturn(ReturnStmt &s, FunctionDecl &fn) {
 }
 
 void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
+    // 'typeof(p) q' of an array parameter 'p' declares a pointer, as 'p' is one.
+    bool isTypeof = s.declType && s.declType->kind == TypeKind::Typeof;
     s.declType = resolveType(s.declType);
     if (auto why = whyNotAnObject(s.declType); !why.empty()) {
         diag_.error(s.loc, "variable '" + s.name + "' " + why);
         s.declType = makeError();
     }
+    s.declType = sizeArrayFromInit(s.declType, s.init.get());
+    // The variable keeps its type, so that its uses don't report errors too.
+    bool sized = isTypeof || requireSizedVariable(s.name, s.declType, s.loc);
 
     // Variable-length array: 'unsafe { int arr[n]; }' where 'n' isn't a
     // compile-time constant (ConstEvalEngine::resolveArraySizes marked this
@@ -2810,7 +2840,6 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
         TypePtr savedExpectedType = expectedType_;
         if (s.declType && !s.declType->isError()) expectedType_ = s.declType;
         if (s.declType) adoptTupleLiteral(s.init, resolveType(s.declType));
-        s.declType = sizeArrayFromInit(s.declType, s.init.get());
         initTy = checkInitializer(s.init, s.declType);
         expectedType_ = savedExpectedType;
 
@@ -2841,7 +2870,7 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
         }
 
         if (s.declType) initTy = coerceGenericFnValue(*s.init, initTy, s.declType);
-        if (s.declType && !s.declType->isError() && !initTy->isError()) {
+        if (sized && s.declType && !s.declType->isError() && !initTy->isError()) {
             checkConstDecay(*s.init, s.declType);
             if (!canImplicitlyConvert(initTy, s.declType) &&
                 !intLiteralFitsType(*s.init, s.declType) &&

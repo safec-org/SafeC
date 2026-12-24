@@ -275,9 +275,39 @@ int strip_arr(int t) {
     return t;
 }
 
+// 'int a[];', also with an empty or no list as its initializer: an error for
+// a variable defined here (C++ Sema::requireSizedVariable), returning 0. The
+// variable keeps its type, so that its uses don't report errors too.
+int require_sized_var(int s, int t, int init) {
+    int u = t;
+    if (init != 0 && g_ty[u].kind == TY_ARRAY && g_ty[u].n < 0 &&
+        (g_node[init].kind == E_STR || (g_node[init].kind == E_INITLIST && g_node[init].nlist > 0))) {
+        u = g_ty[u].base;   // sized from the initializer
+    }
+    int k = g_ty[u].kind;
+    while (k == TY_ARRAY || k == TY_OPT || k == TY_NEWTYPE) {
+        if (k == TY_ARRAY && g_ty[u].n < 0) {
+            msg_reset();
+            msg_lit("variable '");
+            msg_str(g_node[s].sid);
+            msg_lit("' has incomplete type '");
+            msg_type(t);
+            msg_lit("': give the array a size or a non-empty initializer list");
+            error_node(s);
+            return 0;
+        }
+        if (k == TY_NEWTYPE) { u = g_sdef[g_ty[u].n].base; } else { u = g_ty[u].base; }
+        k = g_ty[u].kind;
+    }
+    return 1;
+}
+
 void check_var(int s) {
     int dt = 0;
     if (g_node[s].c != 0) { dt = resolve_type(g_node[s].c); }
+    // 'typeof(p) q' of an array parameter 'p' declares a pointer, as 'p' is one
+    int sized = 1;
+    if (dt != 0 && g_ty[g_node[s].c].kind != TY_TYPEOF) { sized = require_sized_var(s, dt, g_node[s].a); }
     if ((g_node[s].flags & NF_VOLATILE) != 0) { dt = with_volatile_elements(dt); }
     int init = g_node[s].a;
     int it = 0;
@@ -303,7 +333,7 @@ void check_var(int s) {
             track_ref(g_node[init].sid, is_mut, g_node[s].sid, s);
         }
         if (dt != 0) { it = coerce_generic_value(init, it, dt); }
-        if (dt != 0 && is_err(dt) == 0 && is_err(it) == 0) {
+        if (sized == 1 && dt != 0 && is_err(dt) == 0 && is_err(it) == 0) {
             int ok = convertible_to(init, it, dt);
             if (ok == 0) {
                 msg_reset();
@@ -650,13 +680,16 @@ void check_function(int f) {
 void check_global(int g) {
     int n = g_glob[g].node;
     int init = g_node[n].a;
+    int gt = g_glob[g].ty;
+    int sized = 1;
+    if ((g_node[n].flags & NF_EXTERN) == 0) { sized = require_sized_var(n, gt, init); }
     if (init != 0) {
-        int gt = g_glob[g].ty;
         int it = 0;
         adopt_tuple(init, gt);
         if (g_node[init].kind == E_INITLIST) { it = check_initlist(init, gt); }
         else { it = check_expr(init); }
-        int ok = convertible_to(init, it, gt);
+        int ok = 1;
+        if (sized == 1) { ok = convertible_to(init, it, gt); }
         if (ok == 0) {
             msg_reset();
             msg_lit("type mismatch in global variable initializer: cannot convert '");
