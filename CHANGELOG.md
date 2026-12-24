@@ -95,6 +95,10 @@ release tags.
 
 ### Fixed
 
+- On Linux arm64, the epoll reactor used x86's `struct epoll_event` layout, so
+  `std/sched` and `std/async` programs never saw their sockets become ready.
+- `#include <math.h>` failed to parse on Linux arm64. C declarations that use
+  SIMD vector types are now left out; some were imported as a plain `float`.
 - A constant cast of a floating-point number from 2^63 up to `unsigned long`
   (`(unsigned long)1e19`) gave the wrong value.
 - **`spawn_scoped` joins each thread it started exactly once.** One in a

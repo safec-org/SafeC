@@ -14,15 +14,12 @@
 // since epoll_wait only ever reports back the fd that became ready, not
 // which signal (if any) it corresponds to.
 //
-// struct epoll_event is __attribute__((packed)) in <sys/epoll.h> — 12
-// bytes (events:4 + data:8) on both 32- and 64-bit Linux, NOT the 16 bytes
-// a naturally-aligned '{ unsigned int; unsigned long; }' would compute
-// (the 8-byte data field would otherwise pull in 4 bytes of padding after
-// events to reach an 8-byte boundary). EpollEvent below is declared
-// 'packed' to match the kernel's actual wire layout — getting this wrong
-// would silently misalign every element past the first in a multi-event
-// epoll_wait() array, the same class of bug reactor_kqueue.sc's KEvent
-// comment describes for kevent's layout.
+// struct epoll_event's layout depends on the architecture: on x86 (32- and
+// 64-bit) it is packed, 12 bytes (events:4 + data:8); everywhere else (arm64,
+// riscv64, ...) it has its natural alignment, 16 bytes with data at offset 8.
+// EpollEvent below matches each: the wrong one makes epoll_ctl() register,
+// and epoll_wait() report, garbage in 'data'. 'data' is 64 bits wide on
+// 32-bit targets too.
 //
 // sigset_t is 128 bytes in glibc on every Linux architecture it supports
 // (1024 signal bits / 8 = 128, independent of word width) — SigSet below
@@ -42,10 +39,17 @@
 
 namespace std {
 
+#if defined(__x86_64__) || defined(__i386__)
 packed struct EpollEvent {
-    unsigned int  events;   // EPOLLIN / EPOLLOUT / ...
-    unsigned long data;     // epoll_data_t — we only ever use its fd-sized slot
+    unsigned int       events;   // EPOLLIN / EPOLLOUT / ...
+    unsigned long long data;     // epoll_data_t — we only ever use its fd-sized slot
 };
+#else
+struct EpollEvent {
+    unsigned int       events;
+    unsigned long long data;
+};
+#endif
 
 struct SigSet {
     unsigned char bytes[128]; // sizeof(sigset_t) — see file header comment
