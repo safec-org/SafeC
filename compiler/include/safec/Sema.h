@@ -96,6 +96,7 @@ private:
     // ── Scope management ──────────────────────────────────────────────────────
     void pushScope(bool isUnsafe = false);
     void popScope();
+    struct GlobalScopeOnly;
     Symbol *lookup(const std::string &name);
     void    define(Symbol sym);
     bool    inUnsafeScope() const;

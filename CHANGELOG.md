@@ -21,6 +21,11 @@ release tags.
   element. The storage stays yours: using the array itself, or your own
   references and slices of it, is fine. Not reported for containers that share
   one array (`st[0..2]`, `st[2..4]`) or use a row of a multi-dimensional one.
+- **A generic function's body is checked on its own.** It was checked inside
+  the function that first called it, so a call in an `unsafe { }` block let the
+  body do unsafe things without one of its own, and the body could see the
+  caller's variables. Put `unsafe { }` around the unsafe part of the generic
+  function.
 
 ### Fixed
 
