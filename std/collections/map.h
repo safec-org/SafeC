@@ -317,6 +317,8 @@ void HashMap::clear() {
     if (self.cap != 0UL) {
         unsafe { safe_memset_raw_((unsigned char*)self.states, 0, self.cap); }
     }
+    elements_gone_(self.keys);
+    elements_gone_(self.vals);
     self.len = 0UL;
     self.tombstones = 0UL;
 }
@@ -522,6 +524,7 @@ void StrMap::clear() {
             i = i + 1UL;
         }
     }
+    elements_gone_(self.vals);
     self.len = 0UL;
     self.tombstones = 0UL;
 }

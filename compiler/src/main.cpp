@@ -473,6 +473,12 @@ static int runTool(const std::string &exe, const std::vector<std::string> &args,
     return rc;
 }
 
+// The IR names the host the way safec's own LLVM spells it, which isn't
+// always the way this clang does (x86_64-unknown-linux-gnu, x86_64-pc-linux-gnu):
+// the same target, so its warning about "overriding the module target triple"
+// says nothing.
+static const char *const kNoTripleWarning = "-Wno-override-module";
+
 // Assembles+links (or archives) 'llPaths' (one .ll per compiled input —
 // almost always a single entry, but multiple with --emit-bin over several
 // input files: each compiles to its own temp .ll in parallel, then all of
@@ -507,7 +513,7 @@ static bool linkBinary(const std::vector<std::string> &llPaths, const std::strin
         for (auto &llPath : llPaths) {
             llvm::SmallString<256> objPath(llPath);
             llvm::sys::path::replace_extension(objPath, "o");
-            std::vector<std::string> compileArgs = { clang, "-c", llPath, "-o", std::string(objPath) };
+            std::vector<std::string> compileArgs = { clang, "-c", llPath, "-o", std::string(objPath), kNoTripleWarning };
             if (!TargetTriple.getValue().empty())
                 compileArgs.push_back("--target=" + TargetTriple.getValue());
             for (auto &f : gTargetClangFlags) compileArgs.push_back(f);
@@ -526,6 +532,7 @@ static bool linkBinary(const std::vector<std::string> &llPaths, const std::strin
     std::vector<std::string> args = { clang };
     for (auto &llPath : llPaths) args.push_back(llPath);
     args.push_back("-o"); args.push_back(outputPath); args.push_back(optFlag);
+    args.push_back(kNoTripleWarning);
     if (!TargetTriple.getValue().empty())
         args.push_back("--target=" + TargetTriple.getValue());
     for (auto &f : gTargetClangFlags) args.push_back(f);
