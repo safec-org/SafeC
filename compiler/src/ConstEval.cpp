@@ -190,10 +190,22 @@ uint64_t constEvalTypeAlign(const TypePtr &ty) {
 // ConstValue helpers
 // =============================================================================
 
+// A value that fits in 64 bits converts exactly: one from 2^63 up only as an
+// unsigned long, whose bits intVal holds. Others have no C result; they give
+// the nearest value (NaN: 0) rather than undefined behavior in the compiler.
+static int64_t floatToInt(double d) {
+    const double two63 = 9223372036854775808.0;
+    if (d != d)            return 0;
+    if (d < -two63)        return INT64_MIN;
+    if (d < two63)         return (int64_t)d;
+    if (d < 2.0 * two63)   return (int64_t)(uint64_t)d;
+    return INT64_MAX;
+}
+
 int64_t ConstValue::toInt() const {
     switch (kind) {
     case Int:   return intVal;
-    case Float: return (int64_t)floatVal;
+    case Float: return floatToInt(floatVal);
     case Bool:  return boolVal ? 1 : 0;
     default:    return 0;
     }
