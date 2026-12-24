@@ -7,6 +7,8 @@ release tags.
 
 ## [Unreleased]
 
+## [1.0.0-beta-9] - 2026-12-24
+
 ### Breaking
 
 - **Slices and references stored in a container are followed.** Pushing a
