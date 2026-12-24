@@ -15,7 +15,10 @@
 //    a view (a pointer into the middle of another object, '&x.f'), and one
 //    "trusted" object standing for memory reached through a raw pointer or
 //    unsafe pointer indexing (a container's buffer): stores there are not
-//    modelled and every load from it is a fresh, untracked pointer. An
+//    modelled and every load from it is a fresh, untracked pointer. The
+//    exception is a buffer indexed through a reference whose elements hold
+//    slices or plain references: the ones stored in it are remembered, all
+//    elements together, in the buffer object's '@!' cell (see heldCell). An
 //    allocation site has three objects: the most recent allocation, which
 //    can be updated strongly, the earlier ones of the current iteration of
 //    the site's outermost loop, and those of earlier iterations (allocating
@@ -126,7 +129,7 @@ template <class T> void sortedUnion(std::vector<T> &d, const std::vector<T> &s) 
 bool underPrefix(const std::string &p, const std::string &pre) {
     if (pre.empty()) return true;
     if (p.size() < pre.size() || p.compare(0, pre.size(), pre) != 0) return false;
-    return p.size() == pre.size() || p[pre.size()] == '.' || p[pre.size()] == '[';
+    return p.size() == pre.size() || p[pre.size()] == '.' || p[pre.size()] == '[' || p[pre.size()] == '@';
 }
 
 std::string starAll(const std::string &p) {
@@ -167,6 +170,10 @@ std::string normPath(const std::string &p0) {
     return n > 1 ? starAll(*p) : *p;
 }
 
+// Paths into a buffer's elements that hold borrows (see Walker::heldCell).
+constexpr const char *kHeld = "@!";
+bool isHeldPath(const std::string &p) { return p.find(kHeld) != std::string::npos; }
+
 bool hasStar(const std::string &p) { return p.find("[*]") != std::string::npos; }
 
 // std's body-less buffer reallocators (std/mem.h; 'std_realloc_buf_raw_'
@@ -193,7 +200,7 @@ std::string canonEP(const std::string &e0) {
 bool epUnder(const std::string &e0, const std::string &d) {
     std::string e = (!e0.empty() && e0.back() == '~') ? e0.substr(0, e0.size() - 1) + "*" : e0;
     if (e.size() < d.size() || e.compare(0, d.size(), d) != 0) return false;
-    return e.size() == d.size() || d.back() == '*' || std::strchr(".[*~", e[d.size()]);
+    return e.size() == d.size() || d.back() == '*' || std::strchr(".[*~@", e[d.size()]);
 }
 
 bool epRooted(const std::string &e) {
@@ -248,6 +255,37 @@ bool isBorrowTy(const TypePtr &t) {
     const ReferenceType *rt = refOf(t);
     if (rt) return !(rt->base && rt->base->kind == TypeKind::Function);
     return isSliceTy(t);
+}
+// A slice, or a reference that isn't into the heap, an arena or static
+// memory by its type: the borrows remembered when they are stored in a
+// container's buffer.
+bool isLocalBorrowTy(const TypePtr &t) {
+    const ReferenceType *rt = refOf(t);
+    if (rt) return isBorrowTy(t) && rt->region != Region::Heap && rt->region != Region::Arena && rt->region != Region::Static;
+    return isSliceTy(t);
+}
+// ('buffers': how many '&heap' fields to look through, for a container
+// whose elements are containers of borrows.)
+bool holdsLocalBorrow(const TypePtr &t0, int depth = 0, int buffers = 2) {
+    TypePtr t = stripNewtype(t0);
+    if (!t || depth > 8) return false;
+    if (isLocalBorrowTy(t)) return true;
+    switch (t->kind) {
+    case TypeKind::Optional: return holdsLocalBorrow(static_cast<OptionalType &>(*t).inner, depth + 1, buffers);
+    case TypeKind::Array:    return holdsLocalBorrow(static_cast<ArrayType &>(*t).element, depth + 1, buffers);
+    case TypeKind::Tuple:
+        for (auto &x : static_cast<TupleType &>(*t).elementTypes) if (holdsLocalBorrow(x, depth + 1, buffers)) return true;
+        return false;
+    case TypeKind::Struct:
+        for (auto &x : static_cast<StructType &>(*t).fields) {
+            if (holdsLocalBorrow(x.type, depth + 1, buffers)) return true;
+            const ReferenceType *rt = refOf(x.type);
+            if (buffers > 0 && rt && rt->region == Region::Heap && holdsLocalBorrow(rt->base, depth + 1, buffers - 1))
+                return true;
+        }
+        return false;
+    default: return false;
+    }
 }
 bool isRawPtr(const TypePtr &t0) {
     TypePtr t = stripNewtype(t0);
@@ -386,7 +424,8 @@ struct State {
 // ('buf[i]' on a '&heap T'), the object that reference pointed to — the
 // element's address ('&buf[i]') is then an element view of it (see
 // isElemView) rather than an untracked pointer.
-struct CellRef { int obj; std::string path; uint8_t bits = 0; bool weak = false; int elem = -1; };
+struct CellRef { int obj; std::string path; uint8_t bits = 0; bool weak = false; int elem = -1;
+                 bool held = false; };   // held: 'path' is within that element, whose borrows are tracked
 
 struct EV {
     VSet v;
@@ -448,7 +487,18 @@ private:
     // as a container's 'at'/'get' hands out): it is invalidated with the
     // buffer, but what it points to is trusted memory like 'buf[i]' itself.
     bool isElemView(int o) const { return objs_[o].kind == OK::View && objs_[o].prefix.find('@') != std::string::npos; }
-    int elemView(int o) { return isElemView(o) ? o : viewObj(o, "@"); }
+    int elemView(int o, bool held = false, const std::string &path = "") {
+        return isElemView(o) ? o : viewObj(o, held ? kHeld + path : "@");
+    }
+    CellRef heldCell(const CellRef &c) const;
+    void forgetHeld(int obj, const std::string &prefix);
+    // Is this a buffer whose elements hold borrows?
+    bool holdsHeld(int obj) const {
+        auto it = cur_.mem.find(obj);
+        if (it == cur_.mem.end()) return false;
+        for (auto &kv : it->second.vals) if (isHeldPath(kv.first) && !kv.second.empty()) return true;
+        return false;
+    }
     int trusted_ = -1;
     bool strongObj(int o) const;
     CellRef cellOf(const VEnt &e, const std::string &sel) const;
@@ -456,6 +506,7 @@ private:
     // state primitives
     std::vector<std::string> defaultEPs(const State &st, int obj, const std::string &path) const;
     VSet lookup(const State &st, int obj, const std::string &path, const ReferenceType *rt = nullptr);
+    VSet lookupCell(const State &st, int obj, const std::string &path, const ReferenceType *rt);
     void addExt(const State &st, VSet &out, const std::string &cellEP, const ReferenceType *rt);
     void writeCell(int obj, std::string path, const VSet &v, bool strong);
     void write(const std::vector<CellRef> &cells, const VSet &v);
@@ -838,10 +889,34 @@ bool Walker::strongObj(int o) const {
 
 CellRef Walker::cellOf(const VEnt &e, const std::string &sel) const {
     const ObjInfo &oi = objs_[e.obj];
-    if (oi.kind == OK::View && oi.prefix.find('@') != std::string::npos)
-        return {trusted_, "", e.bits, false, e.obj};
+    if (oi.kind == OK::View && oi.prefix.find('@') != std::string::npos) {
+        size_t h = oi.prefix.find(kHeld);
+        if (h == std::string::npos) return {trusted_, "", e.bits, false, e.obj};
+        return {trusted_, normPath(oi.prefix.substr(h + 2) + sel), e.bits, false, e.obj, true};
+    }
     if (oi.kind == OK::View) return {oi.base, normPath(oi.prefix + sel), e.bits};
     return {e.obj, normPath(sel), e.bits};
+}
+
+// An element of a container's buffer is trusted memory, but the slices and
+// references stored in it are remembered in this cell of the buffer object:
+// one for all elements, so a store adds to it and a load may read any. It
+// only keeps what can dangle without the container's own code being at
+// fault (locals, slices of other containers): see writeCell and lookup.
+CellRef Walker::heldCell(const CellRef &c) const {
+    if (!c.held || c.elem < 0 || objs_[c.obj].kind != OK::Trusted) return c;
+    int base = c.elem;
+    std::string pre;
+    if (objs_[base].kind == OK::View) { pre = objs_[base].prefix; base = objs_[base].base; }
+    pre = pre.substr(0, pre.find('@'));
+    return {base, normPath(pre + kHeld + c.path), c.bits, true};
+}
+
+// The container has no elements any more (std's elements_gone_()).
+void Walker::forgetHeld(int obj, const std::string &prefix) {
+    if (isTrusted(obj)) return;
+    clearSubtree(obj, prefix);
+    cur_.mem[obj].lazy[prefix] = {};
 }
 
 // ── State primitives ───────────────────────────────────────────────────────────
@@ -876,6 +951,10 @@ std::vector<std::string> Walker::defaultEPs(const State &st, int obj, const std:
 }
 
 void Walker::addExt(const State &st, VSet &out, const std::string &cellEP, const ReferenceType *rt) {
+    // What an element pointed to on entry: freeing one says nothing about
+    // the others, which share its path.
+    bool held = isHeldPath(cellEP);
+    if (held && canonEP(cellEP).back() == '~') return;
     int o = extObj(cellEP);
     ObjInfo &oi = objs_[o];
     if (rt && oi.region.empty() && !oi.heap) {
@@ -884,9 +963,9 @@ void Walker::addExt(const State &st, VSet &out, const std::string &cellEP, const
     }
     uint8_t bits = 0;
     auto iv = st.invalid.find(o);
-    if (iv != st.invalid.end()) bits |= iv->second;
-    if (!oi.region.empty() && st.extReset.count(oi.region)) bits |= kReset;
-    for (auto &d : st.deep)
+    if (!held && iv != st.invalid.end()) bits |= iv->second;
+    if (!held && !oi.region.empty() && st.extReset.count(oi.region)) bits |= kReset;
+    if (!held) for (auto &d : st.deep)
         if (epUnder(oi.ep, d.first)) {
             bits |= d.second.bits;
             vsUnion(out, d.second.vals);
@@ -902,6 +981,16 @@ void Walker::addExt(const State &st, VSet &out, const std::string &cellEP, const
 VSet Walker::lookup(const State &st, int obj, const std::string &path, const ReferenceType *rt) {
     VSet out;
     if (objs_[obj].kind == OK::Trusted) return out;
+    if (isHeldPath(path)) {
+        out = lookupCell(st, obj, path, rt);
+        for (auto &e : out) e.bits &= (uint8_t)~(kFreed | kReset);
+        return out;
+    }
+    return lookupCell(st, obj, path, rt);
+}
+
+VSet Walker::lookupCell(const State &st, int obj, const std::string &path, const ReferenceType *rt) {
+    VSet out;
     auto it = st.mem.find(obj);
     const ObjCells *oc = it == st.mem.end() ? nullptr : &it->second;
     if (oc) {
@@ -928,9 +1017,17 @@ VSet Walker::lookup(const State &st, int obj, const std::string &path, const Ref
     return out;
 }
 
-void Walker::writeCell(int obj, std::string path, const VSet &v, bool strong) {
+void Walker::writeCell(int obj, std::string path, const VSet &v0, bool strong) {
     if (objs_[obj].kind == OK::Trusted) return;
     path = normPath(path);
+    VSet kept;
+    bool held = isHeldPath(path);
+    if (held)
+        for (auto &e : v0) {
+            OK k = objs_[canonBase(e.obj)].kind;
+            if (isElemView(e.obj) || k == OK::Local || k == OK::Ext || k == OK::Token || holdsHeld(e.obj)) kept.push_back(e);
+        }
+    const VSet &v = held ? kept : v0;
     if (hasStar(path)) {
         VSet merged = lookup(cur_, obj, path);
         vsUnion(merged, v);
@@ -958,7 +1055,10 @@ void Walker::writeCell(int obj, std::string path, const VSet &v, bool strong) {
 
 void Walker::write(const std::vector<CellRef> &cells, const VSet &v) {
     bool strong = cells.size() == 1 && !cells[0].weak;
-    for (auto &c : cells) writeCell(c.obj, c.path, v, strong);
+    for (auto &c0 : cells) {
+        CellRef c = heldCell(c0);
+        writeCell(c.obj, c.path, v, strong && !c.weak);
+    }
 }
 
 void Walker::clearSubtree(int obj, const std::string &prefix) {
@@ -980,10 +1080,11 @@ void Walker::copyAgg(const std::vector<CellRef> &dst0, const std::vector<CellRef
     // The same cell listed twice (a summary's entry paths resolving to the
     // same caller objects) is one copy: without this a call's cost grows
     // with every alias of the cells it touches.
-    auto dedup = [](const std::vector<CellRef> &in, bool keepWeak) {
+    auto dedup = [this](const std::vector<CellRef> &in, bool keepWeak) {
         std::vector<CellRef> out;
         std::set<std::pair<int, std::string>> seen;
-        for (auto &c : in) {
+        for (auto &c0 : in) {
+            CellRef c = heldCell(c0);
             if (seen.insert({c.obj, c.path}).second) { out.push_back(c); continue; }
             if (keepWeak && c.weak)
                 for (auto &o : out) if (o.obj == c.obj && o.path == c.path) o.weak = true;
@@ -1170,6 +1271,8 @@ void Walker::freeObjs(const VSet &v) {
         if (oi.kind == OK::Local || oi.kind == OK::Global || oi.kind == OK::Mark ||
             oi.kind == OK::Temp || oi.kind == OK::Ret || oi.kind == OK::Trusted || oi.kind == OK::Token)
             continue;
+        // Every element's buffer has this one name: this frees one of them.
+        if (oi.kind == OK::Ext && isHeldPath(oi.ep)) continue;
         bases.insert(b);
         if (oi.kind == OK::Ext && epRooted(oi.ep)) summary.frees.insert(oi.ep);
     }
@@ -1190,6 +1293,7 @@ void Walker::moveObjs(const VSet &v) {
         int b = canonBase(e.obj);
         const ObjInfo &oi = objs_[b];
         if (oi.kind != OK::Alloc && oi.kind != OK::Ext) continue;
+        if (oi.kind == OK::Ext && isHeldPath(oi.ep)) continue;   // see freeObjs
         bases.insert(b);
         if (oi.kind == OK::Ext && epRooted(oi.ep)) summary.moves.insert(oi.ep);
     }
@@ -1314,13 +1418,21 @@ State Walker::join(const State &a, const State &b) {
 VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Expr *site) {
     if (!isTracked(ty)) return {};
     if (site && !cells.empty() &&
-        std::all_of(cells.begin(), cells.end(), [&](const CellRef &c) { return isTrusted(c.obj); }))
-        return opaqueResult(*site, ty).v;
+        std::all_of(cells.begin(), cells.end(), [&](const CellRef &c) { return isTrusted(c.obj); })) {
+        VSet held;
+        if (isLocalBorrowTy(ty)) held = load(cells, ty);
+        VSet v = opaqueResult(*site, ty).v;
+        vsUnion(v, held);
+        return v;
+    }
     const ReferenceType *rt = refOf(ty);
     bool saved = recordUses_;
     recordUses_ = rt != nullptr || isSliceTy(ty);
     VSet out;
-    for (auto &c : cells) vsUnion(out, lookup(cur_, c.obj, c.path, rt));
+    for (auto &c0 : cells) {
+        CellRef c = heldCell(c0);
+        vsUnion(out, lookup(cur_, c.obj, c.path, rt));
+    }
     recordUses_ = saved;
     return out;
 }
@@ -1445,7 +1557,14 @@ std::vector<CellRef> Walker::lval(Expr &e) {
             // element of a reference's buffer remembers that buffer, so its
             // address stays tied to it (see CellRef::elem).
             if (bt && bt->kind == TypeKind::Reference && !b.v.empty()) {
-                for (auto &x : b.v) out.push_back({trustedObj(), "", x.bits, false, x.obj});
+                bool held = holdsLocalBorrow(e.type);
+                for (auto &x : b.v) out.push_back({trustedObj(), "", x.bits, false, x.obj, held});
+                return out;
+            }
+            // A raw pointer to a buffer is a container's own code at work: it
+            // is only followed for the borrows the elements hold.
+            if (bt && bt->kind == TypeKind::Pointer && !b.v.empty() && holdsLocalBorrow(e.type)) {
+                for (auto &x : b.v) out.push_back({trustedObj(), "", x.bits, false, x.obj, true});
                 return out;
             }
             out.push_back({trustedObj(), ""});
@@ -1582,7 +1701,7 @@ EV Walker::rval(Expr &e) {
             // view of the buffer; through a raw pointer: untracked.
             if (!std::all_of(cells.begin(), cells.end(), [](const CellRef &c) { return c.elem >= 0; }))
                 return opaqueResult(e, e.type);
-            for (auto &c : cells) vsAdd(r.v, elemView(c.elem), c.bits);
+            for (auto &c : cells) vsAdd(r.v, elemView(c.elem, c.held, c.path), c.bits);
             return r;
         }
         for (auto &c : cells) vsAdd(r.v, viewObj(c.obj, c.path), c.bits);
@@ -1767,8 +1886,10 @@ EV Walker::rval(Expr &e) {
             bool array = rt && stripNewtype(rt->base) && stripNewtype(rt->base)->kind == TypeKind::Array;
             // Part of a buffer reached through a pointer or a reference: like
             // '&buf[i]', it dangles once the buffer is freed or moved.
+            TypePtr et = stripNewtype(e.type);
+            bool held = et && et->kind == TypeKind::Slice && holdsLocalBorrow(static_cast<SliceType &>(*et).element);
             for (auto &x : v)
-                vsAdd(r.v, slice ? x.obj : array ? viewObj(x.obj, "[*]") : elemView(x.obj), x.bits);
+                vsAdd(r.v, slice ? x.obj : array ? viewObj(x.obj, "[*]") : elemView(x.obj, held), x.bits);
         }
         if (se.start) rval(*se.start);
         if (se.end) rval(*se.end);
@@ -2247,6 +2368,27 @@ EV Walker::evalCallInner(CallExpr &e) {
 
     if (fd && !fd->body && args.size() > firstArg && isReallocName(fd->name))
         moveObjs(args[firstArg].v);
+    if (fd && !fd->body && args.size() > firstArg && isReallocName(fd->name)) {
+        // The new buffer holds what the old one did.
+        std::vector<CellRef> from;
+        for (auto &x : args[firstArg].v)
+            if (!isTrusted(x.obj) && !isElemView(x.obj)) from.push_back(cellOf(x, kHeld));
+        int t = tempObj(&e, 50);
+        clearSubtree(t, "");
+        copyAgg({{t, kHeld}}, from);
+        r = opaqueResult(e, e.type);
+        for (auto &x : r.v) copyAgg({{x.obj, kHeld}}, {{t, kHeld}});
+        clearSubtree(t, "");
+        return r;
+    }
+    if (fd && fd->name.find("elements_gone_") != std::string::npos && args.size() > firstArg) {
+        for (auto &x : args[firstArg].v)
+            if (!isTrusted(x.obj) && !isElemView(x.obj)) {
+                CellRef c = cellOf(x, kHeld);
+                forgetHeld(c.obj, c.path);
+            }
+        return r;
+    }
 
     FunctionDecl *callee = drv_.bodyOf(fd);
     const Summary *s = callee ? drv_.summaryOf(callee) : nullptr;
@@ -2367,7 +2509,7 @@ Walker::Res Walker::resolveCells(const std::string &ep, const std::vector<int> &
         res.cells.push_back({argObjs[idx], ""});
     } else if (ep.rfind("g:", 0) == 0) {
         i = 2;
-        while (i < ep.size() && !std::strchr(".[*~", ep[i])) ++i;
+        while (i < ep.size() && !std::strchr(".[*~@", ep[i])) ++i;
         ObjInfo oi = objInfo(OK::Global);
         oi.ep = ep.substr(0, i);
         res.cells.push_back({intern("G" + oi.ep, oi), ""});
@@ -2379,14 +2521,17 @@ Walker::Res Walker::resolveCells(const std::string &ep, const std::vector<int> &
         if (c == '.' || c == '[') {
             size_t j = i + 1;
             if (c == '[') j = ep.find(']', i) + 1;
-            else while (j < ep.size() && !std::strchr(".[*~", ep[j])) ++j;
+            else while (j < ep.size() && !std::strchr(".[*~@", ep[j])) ++j;
             std::string sel = ep.substr(i, j - i);
             for (auto &cell : res.cells) cell.path = normPath(cell.path + sel);
             i = j;
+        } else if (c == '@') {
+            for (auto &cell : res.cells) cell.path = normPath(cell.path + kHeld);
+            i += 2;
         } else if (c == '*') {
             std::vector<CellRef> next;
             for (auto &cell : res.cells)
-                for (auto &x : lookup(cur_, cell.obj, cell.path)) next.push_back(cellOf(x, ""));
+                for (auto &x : lookup(cur_, cell.obj, cell.path)) next.push_back(heldCell(cellOf(x, "")));
             // Several cells may point to the same object: following each
             // '*' without merging them multiplies the cells per dereference.
             std::set<std::tuple<int, std::string, int>> seen;
@@ -2491,6 +2636,12 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
                 report(e.loc, "call to '" + calleeName + "' reads a &heap reference after std::dealloc() freed it");
             else if (b & kMoved)
                 report(e.loc, "call to '" + calleeName + "' reads an element reference after its buffer may have been reallocated");
+            else if (b & kScope) {
+                std::string var = "a local variable";
+                for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
+                report(e.loc, "call to '" + calleeName + "' reads a slice of or reference to " + var + " after " + var +
+                              " went out of scope");
+            }
             else {
                 std::string region;
                 for (auto &x : v) if (region.empty() && (x.bits & kReset)) region = objs_[canonBase(x.obj)].region;
@@ -2521,6 +2672,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         std::vector<CellRef> cells; bool closure;
         std::vector<std::string> deep;
         std::vector<std::pair<std::string, std::vector<CellRef>>> lazy;
+        std::vector<std::string> gone;   // element cells the callee emptied
         std::vector<std::pair<std::string, VSet>> vals;
         VSet any;
     };
@@ -2540,6 +2692,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         p.closure = !w.first.empty() && w.first.back() == '~';
         p.deep = res.deep;
         for (auto &kv : w.second.lazy) {
+            if (kv.second.empty()) { p.gone.push_back(kv.first); continue; }
             std::vector<CellRef> srcs;
             for (auto &ep : kv.second) {
                 Res sr = resolveCells(ep, argObjs);
@@ -2594,6 +2747,9 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
             continue;
         }
         bool single = p.cells.size() == 1 && !p.cells[0].weak;
+        // Only one of several cells is this container's buffer; the others
+        // are ones it outgrew.
+        for (auto &g : p.gone) for (auto &c : p.cells) forgetHeld(c.obj, normPath(c.path + g));
         for (auto &c : p.cells) {
             std::vector<CellRef> dst{{c.obj, c.path, 0, !single}};
             for (auto &l : p.lazy) {
@@ -3132,6 +3288,7 @@ static std::vector<TypePtr> typesAt(const TypePtr &t0, const std::string &path) 
     for (size_t i = 0; i < path.size() && !cur.empty();) {
         size_t j = i + 1;
         if (path[i] == '[') j = std::min(path.find(']', i), path.size() - 1) + 1;
+        else if (path[i] == '@' && j < path.size() && path[j] == '!') ++j;
         else if (path[i] == '.') while (j < path.size() && !std::strchr(".[*~@", path[j])) ++j;
         std::string sel = path.substr(i, j - i);
         std::vector<TypePtr> next;
@@ -3139,7 +3296,7 @@ static std::vector<TypePtr> typesAt(const TypePtr &t0, const std::string &path) 
             TypePtr t = stripNewtype(c);
             while (t && t->kind == TypeKind::Optional) t = stripNewtype(static_cast<OptionalType &>(*t).inner);
             if (!t) continue;
-            if (sel == "@") next.push_back(t);
+            if (sel[0] == '@') next.push_back(t);
             else if (sel == "*") {
                 if (t->kind == TypeKind::Reference) next.push_back(static_cast<ReferenceType &>(*t).base);
                 else if (t->kind == TypeKind::Pointer) next.push_back(static_cast<PointerType &>(*t).base);
@@ -3836,7 +3993,7 @@ void Walker::buildSummary() {
         for (auto &kv : oc.lazy) {
             std::vector<std::string> eps;
             for (auto &e : kv.second) if (epRooted(e)) eps.push_back(e);
-            if (!eps.empty()) fc.lazy[kv.first] = eps;
+            if (!eps.empty() || (kv.second.empty() && isHeldPath(kv.first))) fc.lazy[kv.first] = eps;
         }
         fc.any = toTerms(oc.any);
         return fc;

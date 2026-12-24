@@ -899,7 +899,7 @@ int check_cast(int e) {
     if (g_node[op].kind == E_INITLIST) { st = check_initlist(op, t); }
     else { st = check_expr(op); }
     // a slice is a (pointer, length) pair, not a pointer
-    if (g_ty[st].kind == TY_SLICE && g_ty[t].kind != TY_SLICE && is_err(t) == 0) {
+    if (g_ty[st].kind == TY_SLICE && g_ty[t].kind != TY_SLICE && g_ty[t].kind != TY_VOID && is_err(t) == 0) {
         msg_reset();
         msg_lit("cannot cast slice '");
         msg_type(st);

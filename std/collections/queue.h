@@ -125,6 +125,7 @@ void Queue::clear() {
             i = i + 1UL;
         }
     }
+    elements_gone_(self.data);
     self.head = 0UL;
     self.len = 0UL;
 }
