@@ -275,33 +275,6 @@ int strip_arr(int t) {
     return t;
 }
 
-// 'int a[];', also with an empty or no list as its initializer: an error for
-// a variable defined here (C++ Sema::requireSizedVariable), returning 0. The
-// variable keeps its type, so that its uses don't report errors too.
-int require_sized_var(int s, int t, int init) {
-    int u = t;
-    if (init != 0 && g_ty[u].kind == TY_ARRAY && g_ty[u].n < 0 &&
-        (g_node[init].kind == E_STR || (g_node[init].kind == E_INITLIST && g_node[init].nlist > 0))) {
-        u = g_ty[u].base;   // sized from the initializer
-    }
-    int k = g_ty[u].kind;
-    while (k == TY_ARRAY || k == TY_OPT || k == TY_NEWTYPE) {
-        if (k == TY_ARRAY && g_ty[u].n < 0) {
-            msg_reset();
-            msg_lit("variable '");
-            msg_str(g_node[s].sid);
-            msg_lit("' has incomplete type '");
-            msg_type(t);
-            msg_lit("': give the array a size or a non-empty initializer list");
-            error_node(s);
-            return 0;
-        }
-        if (k == TY_NEWTYPE) { u = g_sdef[g_ty[u].n].base; } else { u = g_ty[u].base; }
-        k = g_ty[u].kind;
-    }
-    return 1;
-}
-
 void check_var(int s) {
     int dt = 0;
     if (g_node[s].c != 0) { dt = resolve_type(g_node[s].c); }
@@ -358,6 +331,8 @@ void check_var(int s) {
         dt = ty_array(g_ty[dt].base, n);
         if (g_node[init].kind == E_INITLIST) { g_node[init].ty = dt; }
     }
+    // still an array once reported, so that its uses don't report errors too
+    if (sized == 0 && g_ty[dt].kind == TY_ARRAY && g_ty[dt].n < 0) { dt = ty_array(g_ty[dt].base, 0); }
     int k = g_ty[dt].kind;
     int aggregate = k == TY_STRUCT || k == TY_ARRAY;
     int flags = 0;

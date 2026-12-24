@@ -868,6 +868,16 @@ int check_slice(int e) {
     int k = g_ty[bt].kind;
     int el = 0;
     int cfl = 0;
+    // nothing to check the range against ('extern int a[]'), as for a pointer
+    int at = bt;
+    if (k == TY_REF) { at = g_ty[bt].base; }
+    if (g_ty[at].kind == TY_ARRAY && g_ty[at].n < 0 && in_unsafe() == 0) {
+        msg_reset();
+        msg_lit("slicing '");
+        msg_type(at);
+        msg_lit("', an array of unknown size, requires 'unsafe' block");
+        error_node(e);
+    }
     if (k == TY_ARRAY) { el = g_ty[bt].base; mark_addr(g_node[e].a); }
     else if (k == TY_PTR) {
         if (in_unsafe() == 0) { err_at(e, "slicing a pointer requires 'unsafe' block"); }
@@ -891,12 +901,48 @@ int check_slice(int e) {
 }
 
 // ── cast ─────────────────────────────────────────────────────────────────────
+// 'int a[];', also with an empty or no list as its initializer: an error for
+// a variable or compound literal defined here (C++ Sema::requireSized), returning 0.
+int require_sized_var(int s, int t, int init) {
+    int u = t;
+    if (init != 0 && g_ty[u].kind == TY_ARRAY && g_ty[u].n < 0 &&
+        (g_node[init].kind == E_STR || (g_node[init].kind == E_INITLIST && g_node[init].nlist > 0))) {
+        u = g_ty[u].base;   // sized from the initializer
+    }
+    int k = g_ty[u].kind;
+    while (k == TY_ARRAY || k == TY_OPT || k == TY_NEWTYPE) {
+        if (k == TY_ARRAY && g_ty[u].n < 0) {
+            msg_reset();
+            if (g_node[s].kind == E_CAST) { msg_lit("compound literal"); }
+            else { msg_lit("variable '"); msg_str(g_node[s].sid); msg_lit("'"); }
+            msg_lit(" has incomplete type '");
+            msg_type(t);
+            msg_lit("': give the array a size or a non-empty initializer list");
+            error_node(s);
+            return 0;
+        }
+        if (k == TY_NEWTYPE) { u = g_sdef[g_ty[u].n].base; } else { u = g_ty[u].base; }
+        k = g_ty[u].kind;
+    }
+    return 1;
+}
+
 int check_cast(int e) {
     int t = resolve_type(g_node[e].c);
     g_node[e].c = t;
     int op = g_node[e].a;
     int st = 0;
-    if (g_node[op].kind == E_INITLIST) { st = check_initlist(op, t); }
+    if (g_node[op].kind == E_INITLIST) {
+        int sized = require_sized_var(e, t, op);
+        st = check_initlist(op, t);
+        // '(int[]){1, 2}' is an 'int[2]'
+        if (sized == 1 && g_ty[t].kind == TY_ARRAY && g_ty[t].n < 0) {
+            t = ty_array(g_ty[t].base, (int)g_node[op].ival);
+            g_node[e].c = t;
+            g_node[op].ty = t;
+            st = t;
+        }
+    }
     else { st = check_expr(op); }
     // a slice is a (pointer, length) pair, not a pointer
     if (g_ty[st].kind == TY_SLICE && g_ty[t].kind != TY_SLICE && is_err(t) == 0) {

@@ -16,6 +16,14 @@ release tags.
   compiler. C's tentative definition (`int a[];` at file scope, one element)
   is an error too: give it a size, or declare it `extern`. scc reports the
   same. Found by the fuzzer.
+- **Arrays of unknown size can be sliced, cast to a pointer and passed on**: an
+  `int a[]` parameter, a variable-length array and an `extern int a[]`. Each
+  crashed the compiler (`a[0..2]`, `(int*)a`, `f(a)`). As for a pointer, slicing
+  one needs `unsafe`, since there is no length to check the range against.
+- **A variable-length array's elements no longer overwrite the stack**: `a[i]`
+  was stored over the variable that holds the elements' address.
+- `(int[]){1, 2}` takes its size from its list; it crashed the compiler, and
+  had no storage in scc. An empty list is an error.
 - scc rejects a negative array size (`int a[-3];`), as safec does.
 
 ## [1.0.0-beta-8] - 2026-12-24

@@ -739,11 +739,12 @@ static bool isUnsizedArray(const TypePtr &t) {
     }
 }
 
-// Defining a variable needs its size: 'int a[];' has storage for no element.
-// 'type' is the declared type, already sized from the initializer if it can be.
-bool Sema::requireSizedVariable(const std::string &name, const TypePtr &type, SourceLocation loc) {
+// Defining an object ('what', for the message) needs its size: 'int a[];' has
+// storage for no element. 'type' is already sized from the initializer if it
+// can be.
+bool Sema::requireSized(const std::string &what, const TypePtr &type, SourceLocation loc) {
     if (!isUnsizedArray(type)) return true;
-    diag_.error(loc, "variable '" + name + "' has incomplete type '" + type->str() +
+    diag_.error(loc, what + " has incomplete type '" + type->str() +
                      "': give the array a size or a non-empty initializer list");
     return false;
 }
@@ -2321,7 +2322,7 @@ void Sema::checkGlobalVar(GlobalVarDecl &gv) {
         diag_.error(gv.loc, "variable '" + gv.name + "' " + why);
         gv.type = makeError();
     }
-    bool sized = gv.isExtern || requireSizedVariable(gv.name, gv.type, gv.loc);
+    bool sized = gv.isExtern || requireSized("variable '" + gv.name + "'", gv.type, gv.loc);
     if (gv.init) {
         TypePtr initTy = checkInitializer(gv.init, gv.type);
         if (sized && !gv.type->isError() && !initTy->isError()) {
@@ -2804,8 +2805,8 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
         s.declType = makeError();
     }
     s.declType = sizeArrayFromInit(s.declType, s.init.get());
-    // The variable keeps its type, so that its uses don't report errors too.
-    bool sized = isTypeof || requireSizedVariable(s.name, s.declType, s.loc);
+    // Still an array once reported, so that its uses don't report errors too.
+    bool sized = isTypeof || requireSized("variable '" + s.name + "'", s.declType, s.loc);
 
     // Variable-length array: 'unsafe { int arr[n]; }' where 'n' isn't a
     // compile-time constant (ConstEvalEngine::resolveArraySizes marked this
@@ -2891,6 +2892,8 @@ void Sema::checkVarDecl(VarDeclStmt &s, FunctionDecl &fn) {
             s.declType = makeError();
         }
     }
+    if (!sized && s.declType->kind == TypeKind::Array && static_cast<ArrayType &>(*s.declType).size == -1)
+        s.declType = makeArray(static_cast<ArrayType &>(*s.declType).element, 0);
     s.resolvedType = s.isVolatile ? withVolatileElements(s.declType) : s.declType;
 
     // thread_local local variable must be static
@@ -5261,6 +5264,11 @@ TypePtr Sema::checkSlice(SliceExpr &e) {
     TypePtr elemTy;
     bool constElem = false;
     e.boundsCheckOmit = inUnsafeScope();
+    // Nothing to check the range against ('int a[]' parameter, 'extern int
+    // a[]'): the same bar as for a pointer.
+    TypePtr arr = baseTy->kind == TypeKind::Reference ? static_cast<ReferenceType &>(*baseTy).base : baseTy;
+    if (arr && arr->kind == TypeKind::Array && static_cast<ArrayType &>(*arr).size < 0 && !inUnsafeScope())
+        diag_.error(e.loc, "slicing '" + arr->str() + "', an array of unknown size, requires 'unsafe' block");
     if (baseTy->kind == TypeKind::Array) {
         elemTy = static_cast<ArrayType &>(*baseTy).element;
         constElem = isReadOnlyPlace(*e.base);
@@ -5392,6 +5400,9 @@ TypePtr Sema::checkCast(CastExpr &e) {
     // generic (target-type-less) dispatch.
     TypePtr srcTy;
     if (e.operand->kind == ExprKind::Compound) {
+        // '(int[]){1, 2}' is an 'int[2]'.
+        e.targetType = sizeArrayFromInit(e.targetType, e.operand.get());
+        requireSized("compound literal", e.targetType, e.loc);
         srcTy = checkCompoundInit(static_cast<CompoundInitExpr &>(*e.operand), e.targetType);
     } else {
         srcTy = checkExpr(*e.operand);

@@ -30,6 +30,7 @@ void release_borrows(int borrower);
 int check_expr(int e);
 int check_call(int e);
 int check_initlist(int e, int target);
+int require_sized_var(int s, int t, int init);
 void adopt_tuple(int e, int expected);
 int coerce_generic_value(int e, int t, int target);
 void queue_func(int f);
