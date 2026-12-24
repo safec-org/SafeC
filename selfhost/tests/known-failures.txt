@@ -7,6 +7,8 @@
 # SIMD vector types are not supported
 ctests/simd/vector_align.sc
 ctests/simd/lane_ops.sc
+# variable-length arrays ('int a[n]' in 'unsafe') are not supported
+ctests/checks/vla.sc
 # malloc_defer (parser sugar) is not supported (SUBSET.md, "Not supported")
 ctests/defer/malloc_defer_loop.sc
 ctests/regions/malloc_defer_typed.sc
