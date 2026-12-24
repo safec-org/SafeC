@@ -374,6 +374,7 @@ struct Tok {
 #define NF_VOLATILE 16777216   // a declaration of a volatile object (var, param, field, global, typedef)
 #define NF_CONSUME  33554432   // a 'consume' method: destroys its receiver (drop() is one too)
 #define NF_NEEDSDROP 1        // E_FIELDCOUNT flag: needs_drop(c) instead of fieldcount(c)
+#define NF_HOLDSBORROW 2      // with NF_NEEDSDROP: std's holds_borrow_(c) instead
 
 struct Node {
     int kind;

@@ -3027,7 +3027,7 @@ TypePtr Sema::checkExpr(Expr &e) {
         auto &fc = static_cast<FieldCountExpr &>(e);
         fc.ofType = resolveType(fc.ofType);
         if (fc.isNeedsDrop) {
-            fc.needsDropValue = isMustDrop(fc.ofType) ? 1 : 0;
+            fc.needsDropValue = (fc.isHoldsBorrow ? typeHoldsBorrow(fc.ofType) : isMustDrop(fc.ofType)) ? 1 : 0;
             ty = makeInt(32, true);
             break;
         }

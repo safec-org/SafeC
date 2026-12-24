@@ -53,5 +53,6 @@ ctests/checks/constants_err.sc
 ctests/checks/missing_return_err.sc
 ctests/consts/const_writes_err.sc
 ctests/lifetimes/container_slices_err.sc
+ctests/lifetimes/container_inplace_err.sc
 ctests/lifetimes/slice_escape_err.sc
 ctests/regions/cast_region_err.sc

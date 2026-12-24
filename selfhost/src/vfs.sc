@@ -2,7 +2,7 @@
 #include "scc.h"
 #include "driver.h"
 
-int g_vfs_file[63];
+int g_vfs_file[67];
 
 const char* g_vfs_0_0() {
     return
@@ -7119,6 +7119,741 @@ const char* g_vfs_39_0() {
 
 const char* g_vfs_40_0() {
     return
+    "// SafeC Standard Library — StaticVec<T> / StaticMap<V>: zero-heap collections\n"
+    "//\n"
+    "// Fixed-capacity containers over storage the caller provides — a static\n"
+    "// array, a stack array, an arena block — so nothing is ever allocated and\n"
+    "// the capacity is whatever the backing array's (compile-time) size is.\n"
+    "// Freestanding-safe.\n"
+    "//\n"
+    "//   static int g_buf[32];\n"
+    "//   struct StaticVec<int> v = std::StaticVec::over(g_buf[0..32]);\n"
+    "//   v.push(42);\n"
+    "//   ?int top = v.pop();\n"
+    "//\n"
+    "//   static struct StaticMapSlot<int> g_slots[64];\n"
+    "//   struct StaticMap<int> m = std::StaticMap::over(g_slots[0..64]);\n"
+    "//   m.insert(5UL, 100);\n"
+    "//   int x = m.get(5UL).default(0);\n"
+    "//\n"
+    "// The container holds a slice of the storage: keep the backing array alive\n"
+    "// at least as long as the container.\n"
+    "//\n"
+    "// Elements may own something (String, Vec, ...): push()/insert() take them\n"
+    "// by value (a value that doesn't fit is dropped, and updating a StaticMap\n"
+    "// key drops the old value), pop() moves one out, and clear() drops every\n"
+    "// element still held. The storage is the caller's, so neither container\n"
+    "// has a drop() of its own: clear() one whose elements own resources before\n"
+    "// the storage goes away. If the elements hold slices or references, clear()\n"
+    "// also zeroes the storage.\n"
+    "#pragma once\n"
+    "#include <std/collections/wipe.h>\n"
+    "\n"
+    "namespace std {\n"
+    "\n"
+    "// ── StaticVec<T> ──────────────────────────────────────────────────────────────\n"
+    "\n"
+    "generic<T>\n"
+    "struct StaticVec {\n"
+    "    []T           data;   // caller's storage\n"
+    "    unsigned long len;\n"
+    "    unsigned long cap;    // data.len\n"
+    "\n"
+    "    static struct StaticVec<T> over([]T storage);  // empty, over the storage's elements\n"
+    "\n"
+    "    int           push(T val);                  // 0 if full\n"
+    "    ?T            pop();                        // null if empty\n"
+    "    ?&T           top() const;\n"
+    "    ?&T           get(unsigned long idx) const; // null if out of range\n"
+    "    unsigned long length() const;\n"
+    "    int           is_empty() const;\n"
+    "    int           is_full() const;\n"
+    "    void          clear();\n"
+    "};\n"
+    "\n"
+    "generic<T>\n"
+    "struct StaticVec<T> StaticVec::over([]T storage) {\n"
+    "    struct StaticVec<T> v;\n"
+    "    v.data = storage;\n"
+    "    v.len = 0UL;\n"
+    "    v.cap = storage.len;\n"
+    "    return v;\n"
+    "}\n"
+    "\n"
+    "generic<T>\n"
+    "int StaticVec::push(T val) {\n"
+    "    if (self.len >= self.cap) { drop(val); return 0; }\n"
+    "    unsafe { self.data[self.len] = val; }\n"
+    "    self.len = self.len + 1UL;\n"
+    "    return 1;\n"
+    "}\n"
+    "\n"
+    "generic<T>\n"
+    "?T StaticVec::pop() {\n"
+    "    if (self.len == 0UL) return null;\n"
+    "    self.len = self.len - 1UL;\n"
+    "    unsafe { return self.data[self.len]; }\n"
+    "}\n"
+    "\n"
+    "generic<T>\n"
+    "?&T StaticVec::top() const {\n"
+    "    if (self.len == 0UL) return null;\n"
+    "    unsafe { return (?&T)&self.data[self.len - 1UL]; }\n"
+    "}\n"
+    "\n"
+    "generic<T>\n"
+    "?&T StaticVec::get(unsigned long idx) const {\n"
+    "    if (idx >= self.len) return null;\n"
+    "    unsafe { return (?&T)&self.data[idx]; }\n"
+    "}\n"
+    "\n"
+    "generic<T>\n"
+    "unsigned long StaticVec::length() const { return self.len; }\n"
+    "\n"
+    "generic<T>\n"
+    "int StaticVec::is_empty() const { return self.len == 0UL; }\n"
+    "\n"
+    "generic<T>\n"
+    "int StaticVec::is_full() const { return self.len >= self.cap; }\n"
+    "\n"
+    "generic<T>\n"
+    "void StaticVec::clear() {\n"
+    "    if const (needs_drop(T)) {\n"
+    "        unsigned long i = 0UL;\n"
+    "        while (i < self.len) { unsafe { drop(self.data[i]); } i = i + 1UL; }\n"
+    "    }\n"
+    "    wipe_borrows_(self.data);\n"
+    "    self.len = 0UL;\n"
+    "}\n"
+    "\n"
+    "// ── StaticMap<V> (unsigned long keys, open addressing) ────────────────────────\n"
+    "\n"
+    "generic<V>\n"
+    "struct StaticMapSlot {\n"
+    "    unsigned long key;\n"
+    "    V             val;\n"
+    "    int           used;\n"
+    "};\n"
+    "\n"
+    "generic<V>\n"
+    "struct StaticMap {\n"
+    "    []StaticMapSlot<V> slots;  // caller's storage\n"
+    "    unsigned long     cap;     // slots.len\n"
+    "    unsigned long     count;\n"
+    "\n"
+    "    static struct StaticMap<V> over([]StaticMapSlot<V> storage);  // empty, over the storage's slots\n"
+    "\n"
+    "    int           insert(unsigned long key, V val);   // insert or update; 0 if full\n"
+    "    ?&V           get(unsigned long key) const;       // null if missing\n"
+    "    int           contains(unsigned long key) const;\n"
+    "    unsigned long length() const;\n"
+    "    int           is_empty() const;\n"
+    "    void          clear();                          // drop every value\n"
+    "\n"
+    "    void          reset_();                         // mark every slot unused (no drops)\n"
+    "};\n"
+    "\n"
+    "generic<V>\n"
+    "struct StaticMap<V> StaticMap::over([]StaticMapSlot<V> storage) {\n"
+    "    struct StaticMap<V> m;\n"
+    "    m.slots = storage;\n"
+    "    m.cap = storage.len;\n"
+    "    m.count = 0UL;\n"
+    "    m.reset_();   // the storage holds no values yet: nothing to drop\n"
+    "    return m;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "int StaticMap::insert(unsigned long key, V val) {\n"
+    "    unsigned long i = 0UL;\n"
+    "    while (i < self.cap) {\n"
+    "        unsigned long s = (key + i) % self.cap;\n"
+    "        unsafe {\n"
+    "            if (!self.slots[s].used || self.slots[s].key == key) {\n"
+    "                if (!self.slots[s].used) { self.slots[s].used = 1; self.count = self.count + 1UL; }\n"
+    "                else drop(self.slots[s].val);\n"
+    "                self.slots[s].key = key;\n"
+    "                self.slots[s].val = val;\n"
+    "                return 1;\n"
+    "            }\n"
+    "        }\n"
+    "        i = i + 1UL;\n"
+    "    }\n"
+    "    drop(val);   // full\n"
+    "    return 0;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "?&V StaticMap::get(unsigned long key) const {\n"
+    "    unsigned long i = 0UL;\n"
+    "    while (i < self.cap) {\n"
+    "        unsigned long s = (key + i) % self.cap;\n"
+    "        unsafe {\n"
+    "            if (!self.slots[s].used) return null;\n"
+    "            if (self.slots[s].key == key) return (?&V)&self.slots[s].val;\n"
+    "        }\n"
+    "        i = i + 1UL;\n"
+    "    }\n"
+    "    return null;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "int StaticMap::contains(unsigned long key) const { return !self.get(key).is_null(); }\n"
+    "\n"
+    "generic<V>\n"
+    "unsigned long StaticMap::length() const { return self.count; }\n"
+    "\n"
+    "generic<V>\n"
+    "int StaticMap::is_empty() const { return self.count == 0UL; }\n"
+    "\n"
+    "generic<V>\n"
+    "void StaticMap::clear() {\n"
+    "    if const (needs_drop(V)) {\n"
+    "        unsafe {\n"
+    "            unsigned long i = 0UL;\n"
+    "            while (i < self.cap) { if (self.slots[i].used) drop(self.slots[i].val); i = i + 1UL; }\n"
+    "        }\n"
+    "    }\n"
+    "    wipe_borrows_(self.slots);\n"
+    "    self.reset_();\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void StaticMap::reset_() {\n"
+    "    unsafe {\n"
+    "        unsigned long i = 0UL;\n"
+    "        while (i < self.cap) { self.slots[i].used = 0; i = i + 1UL; }\n"
+    "    }\n"
+    "    self.count = 0UL;\n"
+    "}\n"
+    "\n"
+    "} // namespace std\n";
+}
+
+const char* g_vfs_41_0() {
+    return
+    "// SafeC Standard Library — clearing containers over in-place storage\n"
+    "//\n"
+    "// For the clear() of a container whose elements live in an array rather than\n"
+    "// a buffer of its own (StaticVec, StaticMap, BTree). If T holds slices or\n"
+    "// references, zeroes every element of s: the caller can still reach the array\n"
+    "// itself, and must not find a stale one there. Also tells the compiler's\n"
+    "// lifetime checks that they are gone. Does nothing for any other T.\n"
+    "#pragma once\n"
+    "\n"
+    "namespace std {\n"
+    "\n"
+    "generic<T> void wipe_borrows_([]T s) {\n"
+    "    if const (holds_borrow_(T)) {\n"
+    "        unsafe {\n"
+    "            unsigned char* p = (unsigned char*)s.ptr;\n"
+    "            unsigned long n = (unsigned long)s.len * (unsigned long)sizeof(T);\n"
+    "            for (unsigned long i = 0UL; i < n; i = i + 1UL) { p[i] = (unsigned char)0; }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "} // namespace std\n";
+}
+
+const char* g_vfs_42_0() {
+    return
+    "// SafeC Standard Library — BTree<V>: B-tree ordered map, unsigned long keys\n"
+    "//\n"
+    "//   ?&BTree<int> tq = std::alloc(sizeof(struct BTree<int>));  // ~pool-sized; keep it off the stack\n"
+    "//   &BTree<int> t = std::expect_ref(tq, \"oom\");\n"
+    "//   t.init();\n"
+    "//   t.insert(42UL, 7);\n"
+    "//   int v = t.get(42UL).default(0);\n"
+    "//\n"
+    "// Deterministic O(log n) lookups with no heap use after construction: nodes\n"
+    "// come from a fixed in-struct pool of BTREE_POOL_SIZE nodes (minimum degree\n"
+    "// BTREE_ORDER, so up to BTREE_MAX_KEYS keys per node), and nodes freed by a\n"
+    "// merge go on a free list for reuse. Values are stored by value; get() hands\n"
+    "// out a '?&V' into the pool, valid until the next insert()/remove().\n"
+    "//\n"
+    "// The tree owns its values, which may own something themselves (String,\n"
+    "// Vec, ...): insert() takes the value by value (overwriting a key drops the\n"
+    "// old value; one it can't store is dropped), remove() moves it out, and\n"
+    "// clear() drops every value still in the tree. The tree lives in place\n"
+    "// (usually behind a reference), so it has no drop() of its own: clear() a\n"
+    "// tree whose values own resources before releasing its memory.\n"
+    "#pragma once\n"
+    "#include <std/collections/wipe.h>\n"
+    "\n"
+    "#define BTREE_ORDER      4      // min keys per non-root node\n"
+    "#define BTREE_MAX_KEYS   7      // 2*ORDER - 1\n"
+    "#define BTREE_MAX_CHILD  8      // 2*ORDER\n"
+    "#define BTREE_POOL_SIZE  256    // max nodes in the pool\n"
+    "\n"
+    "namespace std {\n"
+    "\n"
+    "generic<V>\n"
+    "struct BTreeNode {\n"
+    "    unsigned long keys[BTREE_MAX_KEYS];\n"
+    "    V             vals[BTREE_MAX_KEYS];\n"
+    "    unsigned long children[BTREE_MAX_CHILD]; // pool index + 1 (0 = none)\n"
+    "    int           n;            // number of keys\n"
+    "    int           leaf;         // 1 if leaf node\n"
+    "};\n"
+    "\n"
+    "generic<V>\n"
+    "struct BTree {\n"
+    "    struct BTreeNode<V> pool[BTREE_POOL_SIZE];\n"
+    "    int                 pool_used;  // high-water mark\n"
+    "    unsigned long       free_head;  // freed nodes, chained through children[0]\n"
+    "    unsigned long       root;       // pool index + 1 (0 = empty tree)\n"
+    "    unsigned long       count;      // key-value pairs\n"
+    "\n"
+    "    // Initialise (or reset) an empty tree in place. Only the scalar fields\n"
+    "    // are touched — pool nodes are claimed lazily, so a ~pool-sized memset\n"
+    "    // (or a by-value constructor copying the whole pool) would be pure waste.\n"
+    "    void          init();\n"
+    "    int           insert(unsigned long key, V val);  // insert or overwrite; 0 if the pool is full\n"
+    "    ?&V           get(unsigned long key) const;      // null if missing\n"
+    "    int           contains(unsigned long key) const;\n"
+    "    ?V            remove(unsigned long key);         // the removed value, or null\n"
+    "    unsigned long length() const;\n"
+    "    int           is_empty() const;\n"
+    "    void          foreach(fn void(unsigned long, &V) cb);  // ascending key order\n"
+    "    void          clear();   // drop every value; the tree is empty afterwards\n"
+    "\n"
+    "    // ── Internal ────────────────────────────────────────────────────────────\n"
+    "    &BTreeNode<V> node_(unsigned long idx) const;\n"
+    "    unsigned long alloc_node_();\n"
+    "    void          free_node_(unsigned long idx);\n"
+    "    int           split_child_(unsigned long parent_idx, int pos);\n"
+    "    void          merge_(unsigned long node_idx, int idx);\n"
+    "    void          borrow_prev_(unsigned long node_idx, int idx);\n"
+    "    void          borrow_next_(unsigned long node_idx, int idx);\n"
+    "    void          fill_(unsigned long node_idx, int idx);\n"
+    "    int           remove_(unsigned long node_idx, unsigned long key);\n"
+    "    void          foreach_(unsigned long node_idx, fn void(unsigned long, &V) cb);\n"
+    "    void          drop_vals_(unsigned long node_idx);\n"
+    "};\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::init() {\n"
+    "    self.pool_used = 0;\n"
+    "    self.free_head = 0UL;\n"
+    "    self.root      = 0UL;\n"
+    "    self.count     = 0UL;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "&BTreeNode<V> BTree::node_(unsigned long idx) const {\n"
+    "    unsafe { return (&BTreeNode<V>)&self.pool[idx - 1UL]; }   // callers that modify it aren't const\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "unsigned long BTree::alloc_node_() {\n"
+    "    unsigned long idx = 0UL;\n"
+    "    if (self.free_head != 0UL) {\n"
+    "        idx = self.free_head;\n"
+    "        unsafe { self.free_head = self.pool[idx - 1UL].children[0]; }\n"
+    "    } else {\n"
+    "        if (self.pool_used >= BTREE_POOL_SIZE) return 0UL;\n"
+    "        self.pool_used = self.pool_used + 1;\n"
+    "        idx = (unsigned long)self.pool_used;\n"
+    "    }\n"
+    "    &BTreeNode<V> n = self.node_(idx);\n"
+    "    unsafe {\n"
+    "        int i = 0;\n"
+    "        while (i < BTREE_MAX_CHILD) { n.children[i] = 0UL; i = i + 1; }\n"
+    "    }\n"
+    "    n.n = 0;\n"
+    "    n.leaf = 1;\n"
+    "    return idx;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::free_node_(unsigned long idx) {\n"
+    "    &BTreeNode<V> n = self.node_(idx);\n"
+    "    unsafe { n.children[0] = self.free_head; }\n"
+    "    self.free_head = idx;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "unsigned long BTree::length() const { return self.count; }\n"
+    "\n"
+    "generic<V>\n"
+    "int BTree::is_empty() const { return self.count == 0UL; }\n"
+    "\n"
+    "// ── Search ────────────────────────────────────────────────────────────────────\n"
+    "\n"
+    "generic<V>\n"
+    "?&V BTree::get(unsigned long key) const {\n"
+    "    unsigned long cur = self.root;\n"
+    "    while (cur != 0UL) {\n"
+    "        &BTreeNode<V> n = self.node_(cur);\n"
+    "        unsafe {\n"
+    "            int i = 0;\n"
+    "            while (i < n.n && key > n.keys[i]) { i = i + 1; }\n"
+    "            if (i < n.n && key == n.keys[i]) return (?&V)&n.vals[i];\n"
+    "            if (n.leaf != 0) return null;\n"
+    "            cur = n.children[i];\n"
+    "        }\n"
+    "    }\n"
+    "    return null;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "int BTree::contains(unsigned long key) const { return !self.get(key).is_null(); }\n"
+    "\n"
+    "// ── Insert ────────────────────────────────────────────────────────────────────\n"
+    "\n"
+    "// Splits the full child at parent.children[pos] around its median key,\n"
+    "// which moves up into parent. 0 if the pool is exhausted.\n"
+    "generic<V>\n"
+    "int BTree::split_child_(unsigned long parent_idx, int pos) {\n"
+    "    unsigned long sib_idx = self.alloc_node_();\n"
+    "    if (sib_idx == 0UL) return 0;\n"
+    "    &BTreeNode<V> parent = self.node_(parent_idx);\n"
+    "    unsigned long child_idx = 0UL;\n"
+    "    unsafe { child_idx = parent.children[pos]; }\n"
+    "    &BTreeNode<V> child = self.node_(child_idx);\n"
+    "    &BTreeNode<V> sib = self.node_(sib_idx);\n"
+    "    unsafe {\n"
+    "        sib.leaf = child.leaf;\n"
+    "        sib.n    = BTREE_ORDER - 1;\n"
+    "        int i = 0;\n"
+    "        while (i < BTREE_ORDER - 1) {\n"
+    "            sib.keys[i] = child.keys[BTREE_ORDER + i];\n"
+    "            sib.vals[i] = child.vals[BTREE_ORDER + i];\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        if (child.leaf == 0) {\n"
+    "            i = 0;\n"
+    "            while (i < BTREE_ORDER) { sib.children[i] = child.children[BTREE_ORDER + i]; i = i + 1; }\n"
+    "        }\n"
+    "        child.n = BTREE_ORDER - 1;\n"
+    "\n"
+    "        int j = parent.n;\n"
+    "        while (j >= pos + 1) { parent.children[j + 1] = parent.children[j]; j = j - 1; }\n"
+    "        parent.children[pos + 1] = sib_idx;\n"
+    "        j = parent.n - 1;\n"
+    "        while (j >= pos) {\n"
+    "            parent.keys[j + 1] = parent.keys[j];\n"
+    "            parent.vals[j + 1] = parent.vals[j];\n"
+    "            j = j - 1;\n"
+    "        }\n"
+    "        parent.keys[pos] = child.keys[BTREE_ORDER - 1];\n"
+    "        parent.vals[pos] = child.vals[BTREE_ORDER - 1];\n"
+    "        parent.n = parent.n + 1;\n"
+    "    }\n"
+    "    return 1;\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "int BTree::insert(unsigned long key, V val) {\n"
+    "    // Overwrite in place first: no splits for a key that's already present.\n"
+    "    match (self.get(key)) {\n"
+    "        case some(slot): { unsafe { drop(*slot); *slot = val; } return 1; }\n"
+    "        case null: { }\n"
+    "    }\n"
+    "    if (self.root == 0UL) {\n"
+    "        unsigned long r = self.alloc_node_();\n"
+    "        if (r == 0UL) { drop(val); return 0; }\n"
+    "        self.root = r;\n"
+    "    }\n"
+    "    if (self.node_(self.root).n == BTREE_MAX_KEYS) {\n"
+    "        unsigned long nr = self.alloc_node_();\n"
+    "        if (nr == 0UL) { drop(val); return 0; }\n"
+    "        &BTreeNode<V> top = self.node_(nr);\n"
+    "        top.leaf = 0;\n"
+    "        unsafe { top.children[0] = self.root; }\n"
+    "        if (!self.split_child_(nr, 0)) { self.free_node_(nr); drop(val); return 0; }\n"
+    "        self.root = nr;\n"
+    "    }\n"
+    "    // Descend, splitting full children before entering them.\n"
+    "    unsigned long cur = self.root;\n"
+    "    while (1) {\n"
+    "        &BTreeNode<V> n = self.node_(cur);\n"
+    "        int i = n.n - 1;\n"
+    "        if (n.leaf != 0) {\n"
+    "            unsafe {\n"
+    "                while (i >= 0 && key < n.keys[i]) {\n"
+    "                    n.keys[i + 1] = n.keys[i];\n"
+    "                    n.vals[i + 1] = n.vals[i];\n"
+    "                    i = i - 1;\n"
+    "                }\n"
+    "                n.keys[i + 1] = key;\n"
+    "                n.vals[i + 1] = val;\n"
+    "            }\n"
+    "            n.n = n.n + 1;\n"
+    "            self.count = self.count + 1UL;\n"
+    "            return 1;\n"
+    "        }\n"
+    "        unsafe { while (i >= 0 && key < n.keys[i]) { i = i - 1; } }\n"
+    "        i = i + 1;\n"
+    "        unsigned long child = 0UL;\n"
+    "        unsafe { child = n.children[i]; }\n"
+    "        if (self.node_(child).n == BTREE_MAX_KEYS) {\n"
+    "            if (!self.split_child_(cur, i)) { drop(val); return 0; }\n"
+    "            unsafe {\n"
+    "                if (key > n.keys[i]) i = i + 1;\n"
+    "                child = n.children[i];\n"
+    "            }\n"
+    "        }\n"
+    "        cur = child;\n"
+    "    }\n"
+    "    drop(val);   // unreachable\n"
+    "    return 0;\n"
+    "}\n"
+    "\n"
+    "// ── Traversal ─────────────────────────────────────────────────────────────────\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::foreach_(unsigned long node_idx, fn void(unsigned long, &V) cb) {\n"
+    "    if (node_idx == 0UL) return;\n"
+    "    &BTreeNode<V> n = self.node_(node_idx);\n"
+    "    unsafe {\n"
+    "        int i = 0;\n"
+    "        while (i < n.n) {\n"
+    "            if (n.leaf == 0) self.foreach_(n.children[i], cb);\n"
+    "            cb(n.keys[i], &n.vals[i]);\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        if (n.leaf == 0) self.foreach_(n.children[n.n], cb);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::foreach(fn void(unsigned long, &V) cb) { self.foreach_(self.root, cb); }\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::drop_vals_(unsigned long node_idx) {\n"
+    "    if (node_idx == 0UL) return;\n"
+    "    &BTreeNode<V> n = self.node_(node_idx);\n"
+    "    unsafe {\n"
+    "        int i = 0;\n"
+    "        while (i < n.n) { drop(n.vals[i]); i = i + 1; }\n"
+    "        if (n.leaf == 0) {\n"
+    "            i = 0;\n"
+    "            while (i <= n.n) { self.drop_vals_(n.children[i]); i = i + 1; }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::clear() {\n"
+    "    if const (needs_drop(V)) self.drop_vals_(self.root);\n"
+    "    wipe_borrows_(self.pool[..]);\n"
+    "    self.pool_used = 0;\n"
+    "    self.free_head = 0UL;\n"
+    "    self.root      = 0UL;\n"
+    "    self.count     = 0UL;\n"
+    "}\n"
+    "\n"
+    "// ── Delete ────────────────────────────────────────────────────────────────────\n"
+    "// Standard B-tree deletion (CLRS): a key in a leaf is removed directly; a key\n"
+    "// in an internal node is replaced by its in-order predecessor or successor\n"
+    "// (from whichever adjacent child can spare a key) and that key is deleted\n"
+    "// from the child; before descending into a child for a key not in the\n"
+    "// current node, the child is topped up to at least BTREE_ORDER keys (borrow\n"
+    "// from a sibling, or merge with one) so deletion never underflows a node.\n"
+    "\n"
+    "// Merges children[idx], the separator keys[idx] and children[idx+1] into\n"
+    "// children[idx] (both children hold BTREE_ORDER-1 keys, so the result is\n"
+    "// exactly BTREE_MAX_KEYS); the emptied right node goes back on the free list.\n"
+    "generic<V>\n"
+    "void BTree::merge_(unsigned long node_idx, int idx) {\n"
+    "    &BTreeNode<V> node = self.node_(node_idx);\n"
+    "    unsigned long right_idx = 0UL;\n"
+    "    unsafe { right_idx = node.children[idx + 1]; }\n"
+    "    unsafe {\n"
+    "        &BTreeNode<V> left  = self.node_(node.children[idx]);\n"
+    "        &BTreeNode<V> right = self.node_(right_idx);\n"
+    "        left.keys[left.n] = node.keys[idx];\n"
+    "        left.vals[left.n] = node.vals[idx];\n"
+    "        int i = 0;\n"
+    "        while (i < right.n) {\n"
+    "            left.keys[left.n + 1 + i] = right.keys[i];\n"
+    "            left.vals[left.n + 1 + i] = right.vals[i];\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        if (left.leaf == 0) {\n"
+    "            i = 0;\n"
+    "            while (i <= right.n) { left.children[left.n + 1 + i] = right.children[i]; i = i + 1; }\n"
+    "        }\n"
+    "        left.n = left.n + 1 + right.n;\n"
+    "\n"
+    "        i = idx;\n"
+    "        while (i < node.n - 1) {\n"
+    "            node.keys[i] = node.keys[i + 1];\n"
+    "            node.vals[i] = node.vals[i + 1];\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        i = idx + 1;\n"
+    "        while (i < node.n) { node.children[i] = node.children[i + 1]; i = i + 1; }\n"
+    "        node.n = node.n - 1;\n"
+    "    }\n"
+    "    self.free_node_(right_idx);\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::borrow_prev_(unsigned long node_idx, int idx) {\n"
+    "    &BTreeNode<V> node = self.node_(node_idx);\n"
+    "    unsafe {\n"
+    "        &BTreeNode<V> child = self.node_(node.children[idx]);\n"
+    "        &BTreeNode<V> sib   = self.node_(node.children[idx - 1]);\n"
+    "        int i = child.n - 1;\n"
+    "        while (i >= 0) {\n"
+    "            child.keys[i + 1] = child.keys[i];\n"
+    "            child.vals[i + 1] = child.vals[i];\n"
+    "            i = i - 1;\n"
+    "        }\n"
+    "        if (child.leaf == 0) {\n"
+    "            i = child.n;\n"
+    "            while (i >= 0) { child.children[i + 1] = child.children[i]; i = i - 1; }\n"
+    "            child.children[0] = sib.children[sib.n];\n"
+    "        }\n"
+    "        child.keys[0] = node.keys[idx - 1];\n"
+    "        child.vals[0] = node.vals[idx - 1];\n"
+    "        node.keys[idx - 1] = sib.keys[sib.n - 1];\n"
+    "        node.vals[idx - 1] = sib.vals[sib.n - 1];\n"
+    "        child.n = child.n + 1;\n"
+    "        sib.n   = sib.n - 1;\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::borrow_next_(unsigned long node_idx, int idx) {\n"
+    "    &BTreeNode<V> node = self.node_(node_idx);\n"
+    "    unsafe {\n"
+    "        &BTreeNode<V> child = self.node_(node.children[idx]);\n"
+    "        &BTreeNode<V> sib   = self.node_(node.children[idx + 1]);\n"
+    "        child.keys[child.n] = node.keys[idx];\n"
+    "        child.vals[child.n] = node.vals[idx];\n"
+    "        if (child.leaf == 0) child.children[child.n + 1] = sib.children[0];\n"
+    "        node.keys[idx] = sib.keys[0];\n"
+    "        node.vals[idx] = sib.vals[0];\n"
+    "        int i = 0;\n"
+    "        while (i < sib.n - 1) {\n"
+    "            sib.keys[i] = sib.keys[i + 1];\n"
+    "            sib.vals[i] = sib.vals[i + 1];\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        if (sib.leaf == 0) {\n"
+    "            i = 0;\n"
+    "            while (i < sib.n) { sib.children[i] = sib.children[i + 1]; i = i + 1; }\n"
+    "        }\n"
+    "        child.n = child.n + 1;\n"
+    "        sib.n   = sib.n - 1;\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "void BTree::fill_(unsigned long node_idx, int idx) {\n"
+    "    &BTreeNode<V> node = self.node_(node_idx);\n"
+    "    unsafe {\n"
+    "        if (idx != 0 && self.node_(node.children[idx - 1]).n >= BTREE_ORDER) {\n"
+    "            self.borrow_prev_(node_idx, idx);\n"
+    "            return;\n"
+    "        }\n"
+    "        if (idx != node.n && self.node_(node.children[idx + 1]).n >= BTREE_ORDER) {\n"
+    "            self.borrow_next_(node_idx, idx);\n"
+    "            return;\n"
+    "        }\n"
+    "    }\n"
+    "    if (idx != node.n) self.merge_(node_idx, idx);\n"
+    "    else self.merge_(node_idx, idx - 1);\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "int BTree::remove_(unsigned long node_idx, unsigned long key) {\n"
+    "    &BTreeNode<V> node = self.node_(node_idx);\n"
+    "    int idx = 0;\n"
+    "    unsafe { while (idx < node.n && node.keys[idx] < key) { idx = idx + 1; } }\n"
+    "    int here = 0;\n"
+    "    unsafe { here = idx < node.n && node.keys[idx] == key; }\n"
+    "\n"
+    "    if (here) {\n"
+    "        if (node.leaf != 0) {\n"
+    "            unsafe {\n"
+    "                int i = idx;\n"
+    "                while (i < node.n - 1) {\n"
+    "                    node.keys[i] = node.keys[i + 1];\n"
+    "                    node.vals[i] = node.vals[i + 1];\n"
+    "                    i = i + 1;\n"
+    "                }\n"
+    "            }\n"
+    "            node.n = node.n - 1;\n"
+    "            return 1;\n"
+    "        }\n"
+    "        unsigned long lc = 0UL;\n"
+    "        unsigned long rc = 0UL;\n"
+    "        unsafe { lc = node.children[idx]; rc = node.children[idx + 1]; }\n"
+    "        if (self.node_(lc).n >= BTREE_ORDER) {\n"
+    "            // predecessor: last key of the rightmost leaf under lc\n"
+    "            unsigned long c = lc;\n"
+    "            while (self.node_(c).leaf == 0) { &BTreeNode<V> cn = self.node_(c); unsafe { c = cn.children[cn.n]; } }\n"
+    "            &BTreeNode<V> leaf = self.node_(c);\n"
+    "            unsafe {\n"
+    "                node.keys[idx] = leaf.keys[leaf.n - 1];\n"
+    "                node.vals[idx] = leaf.vals[leaf.n - 1];\n"
+    "                return self.remove_(lc, node.keys[idx]);\n"
+    "            }\n"
+    "        }\n"
+    "        if (self.node_(rc).n >= BTREE_ORDER) {\n"
+    "            // successor: first key of the leftmost leaf under rc\n"
+    "            unsigned long c = rc;\n"
+    "            while (self.node_(c).leaf == 0) { unsafe { c = self.node_(c).children[0]; } }\n"
+    "            &BTreeNode<V> leaf = self.node_(c);\n"
+    "            unsafe {\n"
+    "                node.keys[idx] = leaf.keys[0];\n"
+    "                node.vals[idx] = leaf.vals[0];\n"
+    "                return self.remove_(rc, node.keys[idx]);\n"
+    "            }\n"
+    "        }\n"
+    "        self.merge_(node_idx, idx);\n"
+    "        return self.remove_(lc, key);\n"
+    "    }\n"
+    "\n"
+    "    if (node.leaf != 0) return 0;   // not in the tree\n"
+    "\n"
+    "    int last = idx == node.n;\n"
+    "    unsigned long child = 0UL;\n"
+    "    unsafe { child = node.children[idx]; }\n"
+    "    if (self.node_(child).n < BTREE_ORDER) self.fill_(node_idx, idx);\n"
+    "    unsafe {\n"
+    "        if (last && idx > node.n) return self.remove_(node.children[idx - 1], key);\n"
+    "        return self.remove_(node.children[idx], key);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "generic<V>\n"
+    "?V BTree::remove(unsigned long key) {\n"
+    "    V out;\n"
+    "    match (self.get(key)) {\n"
+    "        case null: return null;\n"
+    "        case some(v): unsafe { out = *v; }   // moved out; remove_ shifts the slot away\n"
+    "    }\n"
+    "    self.remove_(self.root, key);\n"
+    "    &BTreeNode<V> r = self.node_(self.root);\n"
+    "    if (r.n == 0) {\n"
+    "        unsigned long old = self.root;\n"
+    "        unsafe { self.root = r.leaf == 0 ? r.children[0] : 0UL; }\n"
+    "        self.free_node_(old);\n"
+    "    }\n"
+    "    self.count = self.count - 1UL;\n"
+    "    return out;\n"
+    "}\n"
+    "\n"
+    "} // namespace std\n"
+    "\n"
+    "#pragma scc_impl <std/collections/btree.sc>\n";
+}
+
+const char* g_vfs_43_0() {
+    return
+    "// SafeC Standard Library — BTree<V>: generic, defined entirely in btree.h.\n"
+    "#pragma once\n"
+    "#include <std/collections/btree.h>\n";
+}
+
+const char* g_vfs_44_0() {
+    return
     "// SafeC Standard Library — Fixed-width integer types (C99/C11/C17/C23)\n"
     "// Provides exact-width, minimum-width, and fastest integer type aliases.\n"
     "#pragma once\n"
@@ -7217,7 +7952,7 @@ const char* g_vfs_40_0() {
     "//   unsigned 64-bit : ULL suffix, e.g. 42ULL\n";
 }
 
-const char* g_vfs_41_0() {
+const char* g_vfs_45_0() {
     return
     "// SafeC Standard Library — Integer limit constants (C89/C99/C11/C17/C23)\n"
     "// Implementation assumes LP64 (64-bit POSIX) or LLP64 (Windows 64-bit).\n"
@@ -7260,7 +7995,7 @@ const char* g_vfs_41_0() {
     "#define MB_LEN_MAX  16\n";
 }
 
-const char* g_vfs_42_0() {
+const char* g_vfs_46_0() {
     return
     "// SafeC Standard Library — Floating-point limit constants (C89/C99/C11/C17/C23)\n"
     "// All values assume IEEE 754 binary32 (float) and binary64 (double).\n"
@@ -7330,7 +8065,7 @@ const char* g_vfs_42_0() {
     "#define DECIMAL_DIG  21\n";
 }
 
-const char* g_vfs_43_0() {
+const char* g_vfs_47_0() {
     return
     "// SafeC Standard Library — Boolean type (C99/C11/C17)\n"
     "// Defines bool, true, and false.  SafeC uses int-sized booleans.\n"
@@ -7347,7 +8082,7 @@ const char* g_vfs_43_0() {
     "#endif\n";
 }
 
-const char* g_vfs_44_0() {
+const char* g_vfs_48_0() {
     return
     "// SafeC Standard Library — Fixed-width integer format specifiers (C99/C11/C17/C23)\n"
     "// Use these macros with printf/scanf and the io_printf/io_scan family.\n"
@@ -7416,7 +8151,7 @@ const char* g_vfs_44_0() {
     "#define SCNxMAX  \"llx\"\n";
 }
 
-const char* g_vfs_45_0() {
+const char* g_vfs_49_0() {
     return
     "// SafeC Standard Library — Character classification and conversion (C89–C23)\n"
     "// Functions are locale-aware (delegate to the current C locale).\n"
@@ -7478,7 +8213,7 @@ const char* g_vfs_45_0() {
     "#pragma scc_impl <std/ctype.sc>\n";
 }
 
-const char* g_vfs_46_0() {
+const char* g_vfs_50_0() {
     return
     "// SafeC Standard Library — Character classification and conversion\n"
     "// ASCII / \"C\" locale semantics, implemented natively: freestanding-safe, and\n"
@@ -7506,7 +8241,7 @@ const char* g_vfs_46_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_47_0() {
+const char* g_vfs_51_0() {
     return
     "// SafeC Standard Library — Runtime assertions (C89–C23)\n"
     "// SafeC has compile-time `static_assert` as a built-in keyword.\n"
@@ -7556,7 +8291,7 @@ const char* g_vfs_47_0() {
     "#pragma scc_impl <std/assert.sc>\n";
 }
 
-const char* g_vfs_48_0() {
+const char* g_vfs_52_0() {
     return
     "// SafeC Standard Library — Runtime assertions\n"
     "// runtime_assert() — checked condition with diagnostic message.\n"
@@ -7634,7 +8369,7 @@ const char* g_vfs_48_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_49_0() {
+const char* g_vfs_53_0() {
     return
     "// SafeC Standard Library — Checked integer arithmetic (C23 <stdckdint.h>)\n"
     "// Each function performs op(a, b), stores the wrapped result in *result,\n"
@@ -7675,7 +8410,7 @@ const char* g_vfs_49_0() {
     "#pragma scc_impl <std/stdckdint.sc>\n";
 }
 
-const char* g_vfs_50_0() {
+const char* g_vfs_54_0() {
     return
     "// SafeC Standard Library — Checked integer arithmetic (C23)\n"
     "// Pure SafeC implementation — overflow is detected before the operation.\n"
@@ -7793,7 +8528,7 @@ const char* g_vfs_50_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_51_0() {
+const char* g_vfs_55_0() {
     return
     "#pragma once\n"
     "// SafeC Standard Library — capability traits shared across modules.\n"
@@ -7816,7 +8551,7 @@ const char* g_vfs_51_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_52_0() {
+const char* g_vfs_56_0() {
     return
     "// SafeC Standard Library — Bit manipulation (C23 <stdbit.h> + compiler builtins)\n"
     "// All functions are const-eligible (pure, no side effects).\n"
@@ -7899,7 +8634,7 @@ const char* g_vfs_52_0() {
     "#pragma scc_impl <std/bit.sc>\n";
 }
 
-const char* g_vfs_53_0() {
+const char* g_vfs_57_0() {
     return
     "// SafeC Standard Library — Bit manipulation implementation\n"
     "// Uses GCC/Clang compiler builtins for hardware-accelerated operations.\n"
@@ -8035,7 +8770,7 @@ const char* g_vfs_53_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_54_0() {
+const char* g_vfs_58_0() {
     return
     "// SafeC Standard Library — Result<T,E>: a value or an error, stored inline\n"
     "//\n"
@@ -8136,14 +8871,14 @@ const char* g_vfs_54_0() {
     "#pragma scc_impl <std/result.sc>\n";
 }
 
-const char* g_vfs_55_0() {
+const char* g_vfs_59_0() {
     return
     "// SafeC Standard Library — Result<T,E>: generic, defined entirely in result.h.\n"
     "#pragma once\n"
     "#include <std/result.h>\n";
 }
 
-const char* g_vfs_56_0() {
+const char* g_vfs_60_0() {
     return
     "// SafeC Standard Library — Atomics (C11 <stdatomic.h>)\n"
     "// Lock-free operations on shared integers and pointers.\n"
@@ -8233,7 +8968,7 @@ const char* g_vfs_56_0() {
     "#pragma scc_impl <std/atomic.sc>\n";
 }
 
-const char* g_vfs_57_0() {
+const char* g_vfs_61_0() {
     return
     "// SafeC Standard Library — Atomics (C11 <stdatomic.h>-equivalent surface)\n"
     "//\n"
@@ -8337,7 +9072,7 @@ const char* g_vfs_57_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_58_0() {
+const char* g_vfs_62_0() {
     return
     "// SafeC Standard Library — System declarations (C11/C17/C23 stdlib coverage)\n"
     "#pragma once\n"
@@ -8422,7 +9157,7 @@ const char* g_vfs_58_0() {
     "#pragma scc_impl <std/sys.sc>\n";
 }
 
-const char* g_vfs_59_0() {
+const char* g_vfs_63_0() {
     return
     "// SafeC Standard Library — System (C11/C17/C23 stdlib coverage)\n"
     "// Process control, PRNG, conversions, sorting, and clock wrappers.\n"
@@ -8604,7 +9339,7 @@ const char* g_vfs_59_0() {
     "} // namespace std\n";
 }
 
-const char* g_vfs_60_0() {
+const char* g_vfs_64_0() {
     return
     "#pragma once\n"
     "// SafeC Standard Library — Time (comprehensive C11 <time.h>)\n"
@@ -8678,7 +9413,7 @@ const char* g_vfs_60_0() {
     "#pragma scc_impl <std/time.sc>\n";
 }
 
-const char* g_vfs_61_0() {
+const char* g_vfs_65_0() {
     return
     "// SafeC Standard Library — time implementation\n"
     "#pragma once\n"
@@ -9340,7 +10075,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[39];
     }
-    if (str_eq_lit(name, "std/stdint.h") == 1) {
+    if (str_eq_lit(name, "std/collections/static_vec.h") == 1) {
         if (g_vfs_file[40] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9349,7 +10084,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[40];
     }
-    if (str_eq_lit(name, "std/limits.h") == 1) {
+    if (str_eq_lit(name, "std/collections/wipe.h") == 1) {
         if (g_vfs_file[41] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9358,7 +10093,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[41];
     }
-    if (str_eq_lit(name, "std/float.h") == 1) {
+    if (str_eq_lit(name, "std/collections/btree.h") == 1) {
         if (g_vfs_file[42] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9367,7 +10102,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[42];
     }
-    if (str_eq_lit(name, "std/stdbool.h") == 1) {
+    if (str_eq_lit(name, "std/collections/btree.sc") == 1) {
         if (g_vfs_file[43] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9376,7 +10111,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[43];
     }
-    if (str_eq_lit(name, "std/inttypes.h") == 1) {
+    if (str_eq_lit(name, "std/stdint.h") == 1) {
         if (g_vfs_file[44] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9385,7 +10120,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[44];
     }
-    if (str_eq_lit(name, "std/ctype.h") == 1) {
+    if (str_eq_lit(name, "std/limits.h") == 1) {
         if (g_vfs_file[45] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9394,7 +10129,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[45];
     }
-    if (str_eq_lit(name, "std/ctype.sc") == 1) {
+    if (str_eq_lit(name, "std/float.h") == 1) {
         if (g_vfs_file[46] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9403,7 +10138,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[46];
     }
-    if (str_eq_lit(name, "std/assert.h") == 1) {
+    if (str_eq_lit(name, "std/stdbool.h") == 1) {
         if (g_vfs_file[47] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9412,7 +10147,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[47];
     }
-    if (str_eq_lit(name, "std/assert.sc") == 1) {
+    if (str_eq_lit(name, "std/inttypes.h") == 1) {
         if (g_vfs_file[48] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9421,7 +10156,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[48];
     }
-    if (str_eq_lit(name, "std/stdckdint.h") == 1) {
+    if (str_eq_lit(name, "std/ctype.h") == 1) {
         if (g_vfs_file[49] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9430,7 +10165,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[49];
     }
-    if (str_eq_lit(name, "std/stdckdint.sc") == 1) {
+    if (str_eq_lit(name, "std/ctype.sc") == 1) {
         if (g_vfs_file[50] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9439,7 +10174,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[50];
     }
-    if (str_eq_lit(name, "std/traits.h") == 1) {
+    if (str_eq_lit(name, "std/assert.h") == 1) {
         if (g_vfs_file[51] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9448,7 +10183,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[51];
     }
-    if (str_eq_lit(name, "std/bit.h") == 1) {
+    if (str_eq_lit(name, "std/assert.sc") == 1) {
         if (g_vfs_file[52] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9457,7 +10192,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[52];
     }
-    if (str_eq_lit(name, "std/bit.sc") == 1) {
+    if (str_eq_lit(name, "std/stdckdint.h") == 1) {
         if (g_vfs_file[53] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9466,7 +10201,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[53];
     }
-    if (str_eq_lit(name, "std/result.h") == 1) {
+    if (str_eq_lit(name, "std/stdckdint.sc") == 1) {
         if (g_vfs_file[54] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9475,7 +10210,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[54];
     }
-    if (str_eq_lit(name, "std/result.sc") == 1) {
+    if (str_eq_lit(name, "std/traits.h") == 1) {
         if (g_vfs_file[55] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9484,7 +10219,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[55];
     }
-    if (str_eq_lit(name, "std/atomic.h") == 1) {
+    if (str_eq_lit(name, "std/bit.h") == 1) {
         if (g_vfs_file[56] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9493,7 +10228,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[56];
     }
-    if (str_eq_lit(name, "std/atomic.sc") == 1) {
+    if (str_eq_lit(name, "std/bit.sc") == 1) {
         if (g_vfs_file[57] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9502,7 +10237,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[57];
     }
-    if (str_eq_lit(name, "std/sys.h") == 1) {
+    if (str_eq_lit(name, "std/result.h") == 1) {
         if (g_vfs_file[58] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9511,7 +10246,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[58];
     }
-    if (str_eq_lit(name, "std/sys.sc") == 1) {
+    if (str_eq_lit(name, "std/result.sc") == 1) {
         if (g_vfs_file[59] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9520,7 +10255,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[59];
     }
-    if (str_eq_lit(name, "std/time.h") == 1) {
+    if (str_eq_lit(name, "std/atomic.h") == 1) {
         if (g_vfs_file[60] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9529,7 +10264,7 @@ int vfs_load(int name) {
         }
         return g_vfs_file[60];
     }
-    if (str_eq_lit(name, "std/time.sc") == 1) {
+    if (str_eq_lit(name, "std/atomic.sc") == 1) {
         if (g_vfs_file[61] == 0) {
             int start = g_src_len;
             int n = 0;
@@ -9537,6 +10272,42 @@ int vfs_load(int name) {
             g_vfs_file[61] = add_file(name, start, n);
         }
         return g_vfs_file[61];
+    }
+    if (str_eq_lit(name, "std/sys.h") == 1) {
+        if (g_vfs_file[62] == 0) {
+            int start = g_src_len;
+            int n = 0;
+            n = n + vfs_append(g_vfs_62_0());
+            g_vfs_file[62] = add_file(name, start, n);
+        }
+        return g_vfs_file[62];
+    }
+    if (str_eq_lit(name, "std/sys.sc") == 1) {
+        if (g_vfs_file[63] == 0) {
+            int start = g_src_len;
+            int n = 0;
+            n = n + vfs_append(g_vfs_63_0());
+            g_vfs_file[63] = add_file(name, start, n);
+        }
+        return g_vfs_file[63];
+    }
+    if (str_eq_lit(name, "std/time.h") == 1) {
+        if (g_vfs_file[64] == 0) {
+            int start = g_src_len;
+            int n = 0;
+            n = n + vfs_append(g_vfs_64_0());
+            g_vfs_file[64] = add_file(name, start, n);
+        }
+        return g_vfs_file[64];
+    }
+    if (str_eq_lit(name, "std/time.sc") == 1) {
+        if (g_vfs_file[65] == 0) {
+            int start = g_src_len;
+            int n = 0;
+            n = n + vfs_append(g_vfs_65_0());
+            g_vfs_file[65] = add_file(name, start, n);
+        }
+        return g_vfs_file[65];
     }
     return 0;
 }

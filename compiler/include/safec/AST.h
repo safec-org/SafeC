@@ -365,6 +365,9 @@ struct FieldCountExpr : Expr {
     // 'needs_drop(T)' (same shape): 1 when T is a must-drop type (see
     // Sema::isMustDrop), computed by Sema once T is concrete.
     bool    isNeedsDrop = false;
+    // std-internal 'holds_borrow_(T)', also with isNeedsDrop set: 1 when T
+    // holds a slice or reference whose lifetime is checked in containers.
+    bool    isHoldsBorrow = false;
     int64_t needsDropValue = 0;
     FieldCountExpr(TypePtr t, SourceLocation l)
         : Expr(ExprKind::FieldCount, l), ofType(std::move(t)) {}

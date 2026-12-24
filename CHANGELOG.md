@@ -26,6 +26,11 @@ release tags.
 
 ### Fixed
 
+- A `StaticVec`, `StaticMap` or `BTree` of slices or references can be reused
+  after `clear()`: the compiler kept reporting what it had held before (since
+  1.0.0-beta-8). For such elements `clear()` now also zeroes the storage. A
+  `StaticVec` or `StaticMap` over part of an array (`st[0..2]`) is still
+  reported, as another one may use the rest.
 - `safec --emit-bin` no longer prints clang's "overriding the module target
   triple" warning when clang spells the host's name differently from `safec`
   (Ubuntu's does).

@@ -174,6 +174,15 @@ std::string normPath(const std::string &p0) {
 constexpr const char *kHeld = "@!";
 bool isHeldPath(const std::string &p) { return p.find(kHeld) != std::string::npos; }
 
+// Stands for the entry paths of an array whose elements were wiped (see
+// Walker::forgetArray): it holds nothing it held on entry.
+constexpr const char *kWiped = "!wiped";
+bool isWiped(const std::vector<std::string> &eps) { return eps.size() == 1 && eps[0] == kWiped; }
+// Wiped only if it is on both of the joined paths.
+void joinWiped(std::vector<std::string> &joined, bool both) {
+    if (!both) joined.erase(std::remove(joined.begin(), joined.end(), kWiped), joined.end());
+}
+
 bool hasStar(const std::string &p) { return p.find("[*]") != std::string::npos; }
 
 // std's body-less buffer reallocators (std/mem.h; 'std_realloc_buf_raw_'
@@ -287,6 +296,17 @@ bool holdsLocalBorrow(const TypePtr &t0, int depth = 0, int buffers = 2) {
     default: return false;
     }
 }
+// 'a[..]', or with bounds that are literally the array's.
+bool slicesWhole(const SliceExpr &e) {
+    auto lit = [](const Expr *x, int64_t n) {
+        return x->kind == ExprKind::IntLit && (int64_t)static_cast<const IntLitExpr *>(x)->value == n;
+    };
+    if (e.start && !lit(e.start.get(), 0)) return false;
+    if (!e.end) return true;
+    TypePtr t = e.base ? stripNewtype(e.base->type) : nullptr;
+    if (const ReferenceType *rt = refOf(t)) t = stripNewtype(rt->base);
+    return t && t->kind == TypeKind::Array && lit(e.end.get(), static_cast<ArrayType &>(*t).size);
+}
 bool isRawPtr(const TypePtr &t0) {
     TypePtr t = stripNewtype(t0);
     if (t && t->kind == TypeKind::Optional) t = stripNewtype(static_cast<OptionalType &>(*t).inner);
@@ -377,13 +397,14 @@ struct FactCells {
 struct Summary {
     std::set<std::string> frees;                              // entry objects it may free
     std::set<std::string> moves;                              // entry objects it may move (realloc): element references into them dangle
+    std::set<std::string> splits;                             // entry arrays it takes slices of a part of
     std::set<std::string> resets;                             // regions it may reset/destroy
     std::set<std::pair<std::string, std::string>> freeTos;    // (region, mark's entry path)
     std::set<std::string> uses;                               // entry cells it reads as references
     std::map<std::string, FactCells> writes;                  // designator -> its cells at exit
     FactCells ret;
     bool operator==(const Summary &o) const {
-        return frees == o.frees && moves == o.moves && resets == o.resets && freeTos == o.freeTos && uses == o.uses &&
+        return frees == o.frees && moves == o.moves && splits == o.splits && resets == o.resets && freeTos == o.freeTos && uses == o.uses &&
                writes == o.writes && ret == o.ret;
     }
 };
@@ -492,6 +513,15 @@ private:
     }
     CellRef heldCell(const CellRef &c) const;
     void forgetHeld(int obj, const std::string &prefix);
+    void forgetArray(const CellRef &c);
+    // Objects with an array that part of was sliced: another container may
+    // use the rest of it.
+    std::set<int> split_;
+    void splitObj(int o) {
+        o = canonBase(o);
+        split_.insert(o);
+        if (objs_[o].kind == OK::Ext && epRooted(objs_[o].ep)) summary.splits.insert(objs_[o].ep);
+    }
     // Is this a buffer whose elements hold borrows?
     bool holdsHeld(int obj) const {
         auto it = cur_.mem.find(obj);
@@ -919,6 +949,22 @@ void Walker::forgetHeld(int obj, const std::string &prefix) {
     cur_.mem[obj].lazy[prefix] = {};
 }
 
+// Every element of the array whose elements are the cell 'c' was wiped
+// (std's wipe_borrows_(), for a container over an array of the caller's).
+// Only when 'c' is surely that one, whole array.
+void Walker::forgetArray(const CellRef &c) {
+    if (c.weak || !strongObj(c.obj) || split_.count(c.obj) || isHeldPath(c.path) ||
+        std::count(c.path.begin(), c.path.end(), '[') > 1)
+        return;
+    clearSubtree(c.obj, c.path);
+    auto &oc = cur_.mem[c.obj];
+    for (auto i = oc.vals.begin(); i != oc.vals.end();)
+        i = underPrefix(starAll(i->first), c.path) ? oc.vals.erase(i) : std::next(i);
+    for (auto i = oc.lazy.begin(); i != oc.lazy.end();)
+        i = underPrefix(starAll(i->first), c.path) ? oc.lazy.erase(i) : std::next(i);
+    oc.lazy[c.path] = {kWiped};
+}
+
 // ── State primitives ───────────────────────────────────────────────────────────
 // The entry paths whose contents the cell (obj, path) still holds when it
 // has not been written: a parameter's or global's own memory, an entry
@@ -935,7 +981,7 @@ std::vector<std::string> Walker::defaultEPs(const State &st, int obj, const std:
             }
         if (eps) {
             std::vector<std::string> out;
-            for (auto &e : *eps) out.push_back(e + path.substr(best->size()));
+            for (auto &e : *eps) if (e != kWiped) out.push_back(e + path.substr(best->size()));
             return out;
         }
     }
@@ -1379,7 +1425,9 @@ State Walker::join(const State &a, const State &b) {
                 std::sort(x->begin(), x->end());
                 x->erase(std::unique(x->begin(), x->end()), x->end());
             }
+            bool wiped = isWiped(l) && isWiped(l2);
             sortedUnion(l, l2);
+            joinWiped(l, wiped);
             if (!l.empty()) out.lazy[p] = std::move(l);
         }
         out.any = ca.any;
@@ -1877,8 +1925,12 @@ EV Walker::rval(Expr &e) {
     case ExprKind::Slice: {
         auto &se = static_cast<SliceExpr &>(e);
         TypePtr bt = stripNewtype(se.base->type);
+        bool part = !slicesWhole(se);
         if (bt && bt->kind == TypeKind::Array) {
-            for (auto &c : lval(*se.base)) vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), c.bits);
+            for (auto &c : lval(*se.base)) {
+                vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), c.bits);
+                if (part) splitObj(c.obj);
+            }
         } else {
             VSet v = rval(*se.base).v;
             bool slice = bt && bt->kind == TypeKind::Slice;
@@ -1888,6 +1940,7 @@ EV Walker::rval(Expr &e) {
             // '&buf[i]', it dangles once the buffer is freed or moved.
             TypePtr et = stripNewtype(e.type);
             bool held = et && et->kind == TypeKind::Slice && holdsLocalBorrow(static_cast<SliceType &>(*et).element);
+            if (part && (slice || array)) for (auto &x : v) splitObj(x.obj);
             for (auto &x : v)
                 vsAdd(r.v, slice ? x.obj : array ? viewObj(x.obj, "[*]") : elemView(x.obj, held), x.bits);
         }
@@ -2390,6 +2443,12 @@ EV Walker::evalCallInner(CallExpr &e) {
         return r;
     }
 
+    if (fd && fd->name.find("wipe_borrows_") != std::string::npos && args.size() > firstArg) {
+        const VSet &v = args[firstArg].v;
+        if (v.size() == 1 && !isTrusted(v[0].obj) && !isElemView(v[0].obj)) forgetArray(cellOf(v[0], ""));
+        return r;
+    }
+
     FunctionDecl *callee = drv_.bodyOf(fd);
     const Summary *s = callee ? drv_.summaryOf(callee) : nullptr;
     if (!s) {
@@ -2664,6 +2723,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
     std::vector<std::string> freedDeep;
     std::vector<VSet> freed;
     for (auto &f : s.frees) freed.push_back(resolveObjs(f, argObjs, &freedDeep));
+    for (auto &sp : s.splits) for (auto &x : resolveObjs(sp, argObjs, nullptr)) splitObj(x.obj);
     std::vector<VSet> moved;
     for (auto &m : s.moves) moved.push_back(resolveObjs(m, argObjs, nullptr));
     std::vector<std::pair<std::string, VSet>> freeTos;
@@ -2673,6 +2733,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         std::vector<std::string> deep;
         std::vector<std::pair<std::string, std::vector<CellRef>>> lazy;
         std::vector<std::string> gone;   // element cells the callee emptied
+        std::vector<std::string> wiped;  // arrays it wiped
         std::vector<std::pair<std::string, VSet>> vals;
         VSet any;
     };
@@ -2693,6 +2754,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         p.deep = res.deep;
         for (auto &kv : w.second.lazy) {
             if (kv.second.empty()) { p.gone.push_back(kv.first); continue; }
+            if (isWiped(kv.second)) { p.wiped.push_back(kv.first); continue; }
             std::vector<CellRef> srcs;
             for (auto &ep : kv.second) {
                 Res sr = resolveCells(ep, argObjs);
@@ -2709,6 +2771,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
     clearSubtree(rt, "");
     std::vector<std::pair<std::string, std::vector<CellRef>>> retLazy;
     for (auto &kv : s.ret.lazy) {
+        if (isWiped(kv.second)) continue;
         std::vector<CellRef> srcs;
         for (auto &ep : kv.second) {
             Res sr = resolveCells(ep, argObjs);
@@ -2750,6 +2813,13 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         // Only one of several cells is this container's buffer; the others
         // are ones it outgrew.
         for (auto &g : p.gone) for (auto &c : p.cells) forgetHeld(c.obj, normPath(c.path + g));
+        // Not so for an array: with several, any of them may be the wiped one.
+        if (single)
+            for (auto &g : p.wiped) {
+                CellRef c = p.cells[0];
+                c.path = normPath(c.path + g);
+                forgetArray(c);
+            }
         for (auto &c : p.cells) {
             std::vector<CellRef> dst{{c.obj, c.path, 0, !single}};
             for (auto &l : p.lazy) {
@@ -3993,6 +4063,7 @@ void Walker::buildSummary() {
         for (auto &kv : oc.lazy) {
             std::vector<std::string> eps;
             for (auto &e : kv.second) if (epRooted(e)) eps.push_back(e);
+            if (isWiped(kv.second)) eps = kv.second;
             if (!eps.empty() || (kv.second.empty() && isHeldPath(kv.first))) fc.lazy[kv.first] = eps;
         }
         fc.any = toTerms(oc.any);
@@ -4059,7 +4130,9 @@ void joinFacts(FactCells &into, const FactCells &other, const std::string &desig
                                      : noEntry ? std::vector<std::string>{} : std::vector<std::string>{designator + p};
         std::vector<std::string> w = b != other.lazy.end() ? b->second
                                      : noEntry ? std::vector<std::string>{} : std::vector<std::string>{designator + p};
+        bool wiped = isWiped(v) && isWiped(w);
         sortedUnion(v, w);
+        joinWiped(v, wiped);
         into.lazy[p] = v;
     }
     sortedUnion(into.any, other.any);
@@ -4069,6 +4142,7 @@ Summary joinSummary(const Summary &a, const Summary &b) {
     Summary r = a;
     r.frees.insert(b.frees.begin(), b.frees.end());
     r.moves.insert(b.moves.begin(), b.moves.end());
+    r.splits.insert(b.splits.begin(), b.splits.end());
     r.resets.insert(b.resets.begin(), b.resets.end());
     r.freeTos.insert(b.freeTos.begin(), b.freeTos.end());
     r.uses.insert(b.uses.begin(), b.uses.end());
@@ -4170,6 +4244,8 @@ void Sema::checkMemoryFlow() {
     d.hadErrors = diag_.hasErrors();
     d.run();
 }
+
+bool typeHoldsBorrow(const TypePtr &t) { return holdsLocalBorrow(t); }
 
 bool calleeNeverReturns(const FunctionDecl *fd) { return isNoReturnCallee(fd); }
 

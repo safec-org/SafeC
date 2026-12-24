@@ -18,6 +18,7 @@ namespace safec {
 enum class SymKind { Variable, Function, Type, Region, Enum };
 
 bool calleeNeverReturns(const FunctionDecl *fd);   // MemoryFlow.cpp
+bool typeHoldsBorrow(const TypePtr &t);            // MemoryFlow.cpp: see FieldCountExpr::isHoldsBorrow
 
 struct Symbol {
     SymKind      kind;
