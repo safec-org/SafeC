@@ -2,8 +2,7 @@
 // from 2^63 up as an unsigned long, and no undefined behavior in the compiler
 // (the sanitizer build) where C doesn't.
 newtype Big = long;
-consteval unsigned long above_signed() { return (unsigned long)1e19; }
-static_assert(above_signed() == 10000000000000000000UL, "fits in unsigned long");
+static_assert((unsigned long)1e19 == 10000000000000000000UL, "fits in unsigned long");
 static_assert((long)-1.5 == -1L, "truncates toward zero");
 // CHECK-LABEL: define {{.*}}@main(
 // CHECK: ret i32 11
