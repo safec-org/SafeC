@@ -116,7 +116,8 @@ $exe = (Get-Process -Id $PID).Path
 $env:TEST_INSTALLER = $Installer
 $arch = $env:PROCESSOR_ARCHITECTURE; $env:PROCESSOR_ARCHITECTURE = "none"
 $ErrorActionPreference = "Continue"
-$out = & $exe -NoProfile -Command 'try { Invoke-Expression ([IO.File]::ReadAllText($env:TEST_INSTALLER)) } catch {}; "still here"'
+# (no double quotes in the command: Windows PowerShell drops them)
+$out = & $exe -NoProfile -Command "try { Invoke-Expression ([IO.File]::ReadAllText(`$env:TEST_INSTALLER)) } catch {}; 'still here'"
 Check "an error under 'irm | iex' leaves the terminal open" ("$out" -match "No prebuilt release" -and "$out" -match "still here") "$out"
 & $exe -NoProfile -ExecutionPolicy Bypass -File $Installer *> $null
 Check "an error from 'powershell -File' is a failure exit code" ($LASTEXITCODE -ne 0)
