@@ -23,8 +23,8 @@
 // key drops the old value), pop() moves one out, and clear() drops every
 // element still held. The storage is the caller's, so neither container
 // has a drop() of its own: clear() one whose elements own resources before
-// the storage goes away. If the elements hold slices or references, clear()
-// also zeroes the storage.
+// the storage goes away. If the elements hold slices or references, or own
+// resources, clear() also zeroes the storage.
 #pragma once
 #include <std/collections/wipe.h>
 
@@ -101,7 +101,7 @@ void StaticVec::clear() {
         unsigned long i = 0UL;
         while (i < self.len) { unsafe { drop(self.data[i]); } i = i + 1UL; }
     }
-    wipe_borrows_(self.data);
+    wipe_elements_(self.data);
     self.len = 0UL;
 }
 
@@ -193,7 +193,7 @@ void StaticMap::clear() {
             while (i < self.cap) { if (self.slots[i].used) drop(self.slots[i].val); i = i + 1UL; }
         }
     }
-    wipe_borrows_(self.slots);
+    wipe_elements_(self.slots);
     self.reset_();
 }
 

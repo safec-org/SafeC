@@ -8,7 +8,7 @@
 //
 // Amortized O(1) enqueue/dequeue; the ring grows (doubling, power-of-two
 // capacity) when full. front()/back() hand out '?&T' into the ring, valid
-// until the next enqueue()/free().
+// until the next enqueue()/clear()/free().
 //
 // A Queue owns its elements: it is a Drop type, and T may own something
 // itself (String, Vec, ...). enqueue() takes the element by value (one it

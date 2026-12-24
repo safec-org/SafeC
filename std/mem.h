@@ -93,8 +93,9 @@ unsigned char*  mem_align_ptr_raw_(unsigned char* ptr, unsigned long align);
 generic<T> ?&heap T alloc(unsigned long size) { unsafe { return (?&heap T)alloc_raw_(size); } }
 generic<T> ?&heap T alloc_zeroed(unsigned long size) { unsafe { return (?&heap T)alloc_zeroed_raw_(size); } }
 // Tells the compiler's lifetime checks that the buffer 'ptr' holds no elements
-// any more, so slices and references stored in it earlier don't count. For a
-// container's clear(); does nothing at run time.
+// any more: slices and references stored in it earlier don't count, and
+// references to its elements and slices of it dangle. For a container's
+// clear(); does nothing at run time.
 generic<T> void elements_gone_(?&heap T ptr) { }
 generic<T> void dealloc(?&heap T ptr) { unsafe { dealloc_raw_((unsigned char*)ptr); } }
 generic<T> ?&heap T realloc_buf(?&heap T ptr, unsigned long new_size) {
