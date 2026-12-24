@@ -7,6 +7,8 @@ release tags.
 
 ## [Unreleased]
 
+## [1.0.0-beta-10] - 2026-12-24
+
 ### Breaking
 
 - **`clear()` ends a container's elements.** Using a reference from `get()`,
