@@ -25,6 +25,18 @@ release tags.
 - `safec --emit-bin` no longer prints clang's "overriding the module target
   triple" warning when clang spells the host's name differently from `safec`
   (Ubuntu's does).
+- **Using an array parameter with no size (`int a[]`) as a value no longer
+  crashes the compiler**: slicing it (`a[0..2]`), converting it to a pointer
+  (`int* p = a;`, `(int*)a`, `a + 1`) or passing it on. The same goes for a
+  `typeof(a)` variable, a variable-length array and an `extern int a[]`. As
+  for a pointer, slicing one needs `unsafe`, since there is no length to
+  check the range against.
+  Assigning to one (`a = p;`) repoints it; it wrote over its elements.
+- **The elements of a variable-length array are in its own storage.** Indexing
+  one wrote past an 8-byte variable on the stack instead.
+- **A compound literal takes its array size from its list**: `(int[]){1, 2}`
+  is an `int[2]`. It crashed the compiler. With an empty list, or an unsized
+  inner dimension (`(int[2][]){...}`), it is an error, also in scc.
 - **An array variable with no size is an error at its declaration**: `int a[];`
   as a local, a `static` local or a global, and with an initializer that gives
   no size (`int a[] = {};`, `int a[] = other;`). It was a null pointer, so
@@ -32,14 +44,6 @@ release tags.
   compiler. C's tentative definition (`int a[];` at file scope, one element)
   is an error too: give it a size, or declare it `extern`. scc reports the
   same. Found by the fuzzer.
-- **Arrays of unknown size can be sliced, cast to a pointer and passed on**: an
-  `int a[]` parameter, a variable-length array and an `extern int a[]`. Each
-  crashed the compiler (`a[0..2]`, `(int*)a`, `f(a)`). As for a pointer, slicing
-  one needs `unsafe`, since there is no length to check the range against.
-- **A variable-length array's elements no longer overwrite the stack**: `a[i]`
-  was stored over the variable that holds the elements' address.
-- `(int[]){1, 2}` takes its size from its list; it crashed the compiler, and
-  had no storage in scc. An empty list is an error.
 - scc rejects a negative array size (`int a[-3];`), as safec does.
 
 ## [1.0.0-beta-8] - 2026-12-24

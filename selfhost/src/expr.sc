@@ -902,7 +902,7 @@ int check_slice(int e) {
 
 // ── cast ─────────────────────────────────────────────────────────────────────
 // 'int a[];', also with an empty or no list as its initializer: an error for
-// a variable or compound literal defined here (C++ Sema::requireSized), returning 0.
+// a variable defined here (C++ Sema::requireSized), returning 0.
 int require_sized_var(int s, int t, int init) {
     int u = t;
     if (init != 0 && g_ty[u].kind == TY_ARRAY && g_ty[u].n < 0 &&
@@ -913,8 +913,9 @@ int require_sized_var(int s, int t, int init) {
     while (k == TY_ARRAY || k == TY_OPT || k == TY_NEWTYPE) {
         if (k == TY_ARRAY && g_ty[u].n < 0) {
             msg_reset();
-            if (g_node[s].kind == E_CAST) { msg_lit("compound literal"); }
-            else { msg_lit("variable '"); msg_str(g_node[s].sid); msg_lit("'"); }
+            msg_lit("variable '");
+            msg_str(g_node[s].sid);
+            msg_lit("'");
             msg_lit(" has incomplete type '");
             msg_type(t);
             msg_lit("': give the array a size or a non-empty initializer list");
@@ -933,14 +934,26 @@ int check_cast(int e) {
     int op = g_node[e].a;
     int st = 0;
     if (g_node[op].kind == E_INITLIST) {
-        int sized = require_sized_var(e, t, op);
         st = check_initlist(op, t);
-        // '(int[]){1, 2}' is an 'int[2]'
-        if (sized == 1 && g_ty[t].kind == TY_ARRAY && g_ty[t].n < 0) {
-            t = ty_array(g_ty[t].base, (int)g_node[op].ival);
+        // '(int[]){1, 2}' takes its size from the list
+        if (g_ty[t].kind == TY_ARRAY && g_ty[t].n == -1 && g_node[op].ival > 0L) {
+            t = ty_array_f(g_ty[t].base, (int)g_node[op].ival, g_ty[t].flags);
             g_node[e].c = t;
             g_node[op].ty = t;
             st = t;
+        }
+        // (C++ Sema::requireSizedLiteral)
+        int u = t;
+        while (g_ty[u].kind == TY_ARRAY) {
+            if (g_ty[u].n < 0) {
+                msg_reset();
+                msg_lit("compound literal has incomplete type '");
+                msg_type(t);
+                msg_lit("': give the array a size or a non-empty initializer list");
+                error_node(e);
+                return TY_ERROR;
+            }
+            u = g_ty[u].base;
         }
     }
     else { st = check_expr(op); }

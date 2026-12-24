@@ -193,6 +193,7 @@ private:
     TypePtr resolveSizeofOperand(const TypePtr &ty);
     TypePtr checkInitializer(ExprPtr &init, const TypePtr &to);
     TypePtr sizeArrayFromInit(const TypePtr &ty, const Expr *init);
+    bool requireSizedLiteral(const TypePtr &type, SourceLocation loc);
 
     // ── Heap/arena lifetime analysis ─────────────────────────────────────────
     // Use-after-free, double-free and use-after-arena-reset/free_to checking

@@ -4059,6 +4059,23 @@ TypePtr Sema::sizeArrayFromInit(const TypePtr &ty, const Expr *init) {
     return n > 0 ? makeArray(at.element, n) : ty;
 }
 
+// A compound literal is an object, so its array type needs a constant size
+// (in every dimension). 'type' is already sized from the literal's list.
+bool Sema::requireSizedLiteral(const TypePtr &type, SourceLocation loc) {
+    for (TypePtr t = type; t && t->kind == TypeKind::Array; t = static_cast<ArrayType &>(*t).element) {
+        auto &at = static_cast<ArrayType &>(*t);
+        if (at.size >= 0) continue;
+        if (at.sizeExpr)
+            diag_.error(loc, "cannot evaluate the array size of this compound literal: write it as a number, "
+                             "or '[]' to take it from the list");
+        else
+            diag_.error(loc, "compound literal has incomplete type '" + type->str() +
+                             "': give the array a size or a non-empty initializer list");
+        return false;
+    }
+    return true;
+}
+
 // Checks 'init' as the initializer of an object (or element) of type 'to'.
 TypePtr Sema::checkInitializer(ExprPtr &init, const TypePtr &to) {
     adoptTupleLiteral(init, to);
@@ -5400,10 +5417,18 @@ TypePtr Sema::checkCast(CastExpr &e) {
     // generic (target-type-less) dispatch.
     TypePtr srcTy;
     if (e.operand->kind == ExprKind::Compound) {
-        // '(int[]){1, 2}' is an 'int[2]'.
+        // '(int[2 * 4]){1, 2}': ConstEval sizes only declared types, not one in an expression.
+        if (e.targetType && e.targetType->kind == TypeKind::Array) {
+            auto &at = static_cast<ArrayType &>(*e.targetType);
+            if (at.size < 0 && at.sizeExpr)
+                if (auto n = tryConstInt(*static_cast<const Expr *>(at.sizeExpr)); n && *n >= 0)
+                    e.targetType = makeArray(at.element, *n);
+        }
+        // '(int[]){1, 2}' takes its size from the list, as 'int a[] = {1, 2}' does.
         e.targetType = sizeArrayFromInit(e.targetType, e.operand.get());
-        requireSized("compound literal", e.targetType, e.loc);
+        bool sized = requireSizedLiteral(e.targetType, e.loc);
         srcTy = checkCompoundInit(static_cast<CompoundInitExpr &>(*e.operand), e.targetType);
+        if (!sized) return makeError();
     } else {
         srcTy = checkExpr(*e.operand);
     }

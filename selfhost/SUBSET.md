@@ -176,6 +176,7 @@ These are not implemented, and the error is a parse or name error:
   constant expressions, `typedef struct { ... } T;`, nested braces and
   string literals as array initializers, `int a[] = {...}` at file scope,
   octal escapes, `.5` and hex floats.
+- Variable-length arrays (`int a[n];` in `unsafe`).
 
 These safec errors are not reported (the program compiles):
 
