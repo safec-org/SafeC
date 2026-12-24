@@ -283,6 +283,7 @@ static ExprPtr cloneExprImpl(const Expr *ep, const TypeSubst &subs) {
         auto &fc = static_cast<const FieldCountExpr &>(e);
         auto c = std::make_unique<FieldCountExpr>(substituteType(fc.ofType, subs), fc.loc);
         c->isNeedsDrop = fc.isNeedsDrop;
+        c->isHoldsBorrow = fc.isHoldsBorrow;
         return fix(std::move(c));
     }
     case ExprKind::SizeofPack: {

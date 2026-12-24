@@ -3291,13 +3291,15 @@ ExprPtr Parser::parsePrimaryExpr() {
     auto loc = cur().loc;
     // 'needs_drop(T)': a compile-time constant, 1 if T owns something that
     // must be dropped (for 'if const' in generic code).
-    if (cur().isIdent("needs_drop") && peek().is(TK::LParen)) {
+    bool holdsBorrow = cur().isIdent("holds_borrow_");
+    if ((holdsBorrow || cur().isIdent("needs_drop")) && peek().is(TK::LParen)) {
         consume();
         consume();
         auto t = parseType();
         expect(TK::RParen, "expected ')' after needs_drop type");
         auto fc = std::make_unique<FieldCountExpr>(std::move(t), loc);
         fc->isNeedsDrop = true;
+        fc->isHoldsBorrow = holdsBorrow;
         return fc;
     }
     switch (cur().kind) {

@@ -1438,7 +1438,7 @@ int check_expr(int e) {
         g_node[e].ival = 0L;
         int sk = g_ty[ft].kind;
         if ((g_node[e].flags & NF_NEEDSDROP) != 0) {
-            g_node[e].ival = (long)ty_needs_drop(ft, 0);
+            g_node[e].ival = (long)fieldcount_drop_val(g_node[e].flags, ft);
             t = TY_I32;
         } else {
             if (sk == TY_STRUCT) { g_node[e].ival = (long)g_sdef[g_ty[ft].n].nfield; }

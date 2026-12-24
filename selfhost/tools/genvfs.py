@@ -18,7 +18,7 @@ for d, _, fs in sorted(os.walk(inc)):
 STD_SEED = [
     "io.h", "str.h", "mem.h", "panic.h", "math.h", "fmt.h", "convert.h",
     "collections/slice.h", "collections/vec.h", "collections/string.h",
-    "collections/map.h", "stdint.h", "limits.h", "float.h", "stdbool.h",
+    "collections/map.h", "collections/static_vec.h", "collections/btree.h", "stdint.h", "limits.h", "float.h", "stdbool.h",
     "inttypes.h", "ctype.h", "assert.h", "stdckdint.h", "cmp.h", "traits.h",
     "bit.h", "result.h", "atomic.h", "sys.h",
 ]

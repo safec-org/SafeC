@@ -19,6 +19,7 @@
 // (usually behind a reference), so it has no drop() of its own: clear() a
 // tree whose values own resources before releasing its memory.
 #pragma once
+#include <std/collections/wipe.h>
 
 #define BTREE_ORDER      4      // min keys per non-root node
 #define BTREE_MAX_KEYS   7      // 2*ORDER - 1
@@ -277,6 +278,7 @@ void BTree::drop_vals_(unsigned long node_idx) {
 generic<V>
 void BTree::clear() {
     if const (needs_drop(V)) self.drop_vals_(self.root);
+    wipe_borrows_(self.pool[..]);
     self.pool_used = 0;
     self.free_head = 0UL;
     self.root      = 0UL;

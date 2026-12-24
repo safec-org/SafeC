@@ -1090,11 +1090,12 @@ int parse_unary() {
         g_node[n].a = parse_unary();
         return n;
     }
-    if (cur_word("needs_drop") == 1 && peek(1) == T_LPAREN && is_type_start_tok(g_p + 2) == 1) {
+    int holds = cur_word("holds_borrow_");
+    if ((holds == 1 || cur_word("needs_drop") == 1) && peek(1) == T_LPAREN && is_type_start_tok(g_p + 2) == 1) {
         advance();
         advance();
         int n = new_node(E_FIELDCOUNT, t);
-        g_node[n].flags = NF_NEEDSDROP;
+        g_node[n].flags = holds == 1 ? (NF_NEEDSDROP | NF_HOLDSBORROW) : NF_NEEDSDROP;
         g_node[n].c = parse_type();
         expect_msg(T_RPAREN, "expected ')' after needs_drop type");
         return n;

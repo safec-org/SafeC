@@ -1212,6 +1212,43 @@ int ty_needs_drop(int t, int depth) {
     return 0;
 }
 
+// 1 when t holds a slice or a plain reference (safec's holdsLocalBorrow);
+// 'buffers': how many '&heap' fields to look through.
+int ty_holds_borrow(int t, int depth, int buffers) {
+    if (t == 0 || depth > 8) { return 0; }
+    int k = g_ty[t].kind;
+    if (k == TY_SLICE) { return 1; }
+    if (k == TY_REF) {
+        int r = g_ty[t].n;
+        if (r == R_HEAP || r == R_ARENA || r == R_STATIC) { return 0; }
+        return g_ty[g_ty[t].base].kind == TY_FN ? 0 : 1;
+    }
+    if (k == TY_NEWTYPE) { return ty_holds_borrow(g_sdef[g_ty[t].n].base, depth + 1, buffers); }
+    if (k == TY_ARRAY || k == TY_OPT) { return ty_holds_borrow(g_ty[t].base, depth + 1, buffers); }
+    int i = 0;
+    if (k == TY_TUPLE) {
+        while (i < g_ty[t].nlist) {
+            if (ty_holds_borrow(g_tyl[g_ty[t].list + i], depth + 1, buffers) == 1) { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if (k != TY_STRUCT) { return 0; }
+    int sd = g_ty[t].n;
+    while (i < g_sdef[sd].nfield) {
+        int f = g_field[g_sdef[sd].field0 + i].ty;
+        if (ty_holds_borrow(f, depth + 1, buffers) == 1) { return 1; }
+        if (g_ty[f].kind == TY_OPT) { f = g_ty[f].base; }
+        if (buffers > 0 && g_ty[f].kind == TY_REF && g_ty[f].n == R_HEAP &&
+            ty_holds_borrow(g_ty[f].base, depth + 1, buffers - 1) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+int fieldcount_drop_val(int flags, int t) {
+    return (flags & NF_HOLDSBORROW) != 0 ? ty_holds_borrow(t, 0, 2) : ty_needs_drop(t, 0);
+}
+
 // The (unchecked) expression that drops place 'x' of type t, or 0 when
 // nothing needs dropping: T::drop(), else each owning field / element. An
 // optional's payload is not dropped by scc.
@@ -1540,7 +1577,7 @@ int sema_const_int(int e) {
         g_cval = 0L;
         if ((g_node[e].flags & NF_NEEDSDROP) != 0) {
             if (g_ty[t].kind == TY_NAMED || g_ty[t].kind == TY_GENERIC) { return 0; }
-            g_cval = (long)ty_needs_drop(t, 0);
+            g_cval = (long)fieldcount_drop_val(g_node[e].flags, t);
             return 1;
         }
         if (g_ty[t].kind == TY_STRUCT) { g_cval = (long)g_sdef[g_ty[t].n].nfield; }

@@ -16,6 +16,8 @@ int func_value_type(int f);
 int instance_method(int sd, int name);
 int push_struct_env(int sd);
 int ty_needs_drop(int t, int depth);
+int ty_holds_borrow(int t, int depth, int buffers);
+int fieldcount_drop_val(int flags, int t);
 int sd_has_drop(int sd);
 int drop_glue(int x, int t, int tok, int depth);
 int func_type_from_node(int fnode, int self_ty);
