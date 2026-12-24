@@ -175,6 +175,7 @@ private:
     TypePtr checkCompoundInit(CompoundInitExpr &e, const TypePtr &targetTy);
     std::string whyNotAnObject(const TypePtr &t) const;
     void requireSizedPointee(const TypePtr &ptr, SourceLocation loc);
+    bool requireSized(const std::string &what, const TypePtr &type, SourceLocation loc);
     void checkThreadFn(const Expr &e, const TypePtr &t, const char *what);
     void checkStructLayouts();
     void checkCondition(const Expr &e, const TypePtr &t);

@@ -278,6 +278,9 @@ int strip_arr(int t) {
 void check_var(int s) {
     int dt = 0;
     if (g_node[s].c != 0) { dt = resolve_type(g_node[s].c); }
+    // 'typeof(p) q' of an array parameter 'p' declares a pointer, as 'p' is one
+    int sized = 1;
+    if (dt != 0 && g_ty[g_node[s].c].kind != TY_TYPEOF) { sized = require_sized_var(s, dt, g_node[s].a); }
     if ((g_node[s].flags & NF_VOLATILE) != 0) { dt = with_volatile_elements(dt); }
     int init = g_node[s].a;
     int it = 0;
@@ -303,7 +306,7 @@ void check_var(int s) {
             track_ref(g_node[init].sid, is_mut, g_node[s].sid, s);
         }
         if (dt != 0) { it = coerce_generic_value(init, it, dt); }
-        if (dt != 0 && is_err(dt) == 0 && is_err(it) == 0) {
+        if (sized == 1 && dt != 0 && is_err(dt) == 0 && is_err(it) == 0) {
             int ok = convertible_to(init, it, dt);
             if (ok == 0) {
                 msg_reset();
@@ -328,6 +331,8 @@ void check_var(int s) {
         dt = ty_array(g_ty[dt].base, n);
         if (g_node[init].kind == E_INITLIST) { g_node[init].ty = dt; }
     }
+    // still an array once reported, so that its uses don't report errors too
+    if (sized == 0 && g_ty[dt].kind == TY_ARRAY && g_ty[dt].n < 0) { dt = ty_array(g_ty[dt].base, 0); }
     int k = g_ty[dt].kind;
     int aggregate = k == TY_STRUCT || k == TY_ARRAY;
     int flags = 0;
@@ -650,13 +655,16 @@ void check_function(int f) {
 void check_global(int g) {
     int n = g_glob[g].node;
     int init = g_node[n].a;
+    int gt = g_glob[g].ty;
+    int sized = 1;
+    if ((g_node[n].flags & NF_EXTERN) == 0) { sized = require_sized_var(n, gt, init); }
     if (init != 0) {
-        int gt = g_glob[g].ty;
         int it = 0;
         adopt_tuple(init, gt);
         if (g_node[init].kind == E_INITLIST) { it = check_initlist(init, gt); }
         else { it = check_expr(init); }
-        int ok = convertible_to(init, it, gt);
+        int ok = 1;
+        if (sized == 1) { ok = convertible_to(init, it, gt); }
         if (ok == 0) {
             msg_reset();
             msg_lit("type mismatch in global variable initializer: cannot convert '");
