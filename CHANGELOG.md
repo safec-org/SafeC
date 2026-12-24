@@ -12,6 +12,11 @@ release tags.
 - **The installers take the newest release.** Without a version they took the
   first one GitHub lists, which isn't in date order: v1.0.0-beta-9 was
   installed after v1.0.0-beta-10 came out the same day.
+- `install.sh`: works in fish when it has no configuration directory yet
+  (the install stopped before setting up the shell), and says so when the
+  shell's file still sets up an install in another directory.
+- `--prefix=~/dir` and relative install directories are saved as absolute
+  paths; SafeC was found only from the directory it was installed from.
 - `install.ps1`: runs from a file in Windows PowerShell 5.1 (it didn't parse
   in Western codepages), `-Std core,collections` works from a PowerShell
   prompt, an error under `irm ... | iex` no longer closes the terminal, and

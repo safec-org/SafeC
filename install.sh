@@ -14,7 +14,7 @@ set -euo pipefail
 #
 #  Options:
 #    --prefix=<path>   Install directory (default: ~/safec)
-#    --version=<tag>   Release tag to install (default: newest, including pre-releases)
+#    --version=<tag>   Release tag to install (default: the newest)
 #    --std=<sections>  Prebuilt std sections to install (default: all);
 #                      --std=+<sections> adds sections to an existing install
 #    --skip-env        Skip shell environment configuration
@@ -88,6 +88,13 @@ for arg in "$@"; do
     esac
 done
 PREFIX="${PREFIX:-${HOME}/safec}"
+# It's saved as SAFEC_HOME, so make it absolute. bash passes '--prefix=~/dir'
+# on with the '~'.
+case "$PREFIX" in
+    "~"|"~/"*) PREFIX="${HOME}${PREFIX#"~"}" ;;
+    /*) ;;
+    *) PREFIX="${PWD}/${PREFIX}" ;;
+esac
 
 # --std: 'all', a list of sections, or '+' and sections to add.
 ADD_STD=false
@@ -324,10 +331,15 @@ if [[ "$SKIP_ENV" != true ]]; then
                 printf 'export SAFEC_CLANG="%s"\nexport SAFEC_CLANGXX="%s"\n' "$CLANG_PATH" "$clangxx" >> "$rc_file"
             fi
             ok "Added SAFEC_CLANG to ${rc_file}"
+        elif ! grep -qF "\"${PREFIX}\"" "$rc_file"; then
+            warn "${rc_file} still sets up another install; to use this one, change its SAFEC_HOME and PATH to:"
+            echo "  ${PREFIX}"
+            echo "  ${bin_dir}"
         else
             info "Shell env already configured in ${rc_file} — leaving as-is"
         fi
     else
+        mkdir -p "$(dirname "$rc_file")"
         echo "$env_block" >> "$rc_file"
         ok "Added SAFEC_HOME/PATH to ${rc_file} — restart your shell or 'source ${rc_file}'"
     fi

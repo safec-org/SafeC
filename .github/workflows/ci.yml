@@ -96,6 +96,16 @@ jobs:
           SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard
           SAFEC_HOME: ${{ github.workspace }}/SafeC
 
+      - name: Test install.sh
+        # As the install-sh job does on Linux; a step here, where Homebrew's
+        # LLVM already is, rather than a job waiting for its own Mac.
+        # /bin/bash is macOS's bash 3.2.
+        run: |
+          brew install fish
+          /bin/bash SafeC/.github/scripts/test-install.sh SafeC/install.sh --clang
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # the API's anonymous limit is per IP
+
   # ── Linux (x86_64) ────────────────────────────────────────────────────────
   linux:
     runs-on: ubuntu-latest
@@ -450,6 +460,33 @@ jobs:
           SAFEC: ${{ github.workspace }}/SafeC/compiler/build/safec.exe
           SAFEGUARD_BIN: ${{ github.workspace }}/SafeC/safeguard/build/safeguard.exe
           SAFEC_HOME: ${{ github.workspace }}/SafeC
+
+  # ── install.sh ────────────────────────────────────────────────────────────
+  # The Linux/macOS installer, against the newest published release (not this
+  # commit's build). The runner's own clang is older than SafeC needs, so the
+  # first run sees what a user without one does; then a project is built in
+  # each shell the installer sets up. (macOS: a step of the macos job.)
+  install-sh:
+    # Not -latest: from 26.04 its clang is new enough. 24.04 has clang 18.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GITHUB_TOKEN: ${{ github.token }}   # the API's anonymous limit is per IP
+    steps:
+      - name: Checkout SafeC
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clang too old
+        run: bash .github/scripts/test-install.sh install.sh
+
+      - name: Install LLVM, zsh and fish
+        run: |
+          wget https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh ${{ env.LLVM_VERSION }}
+          sudo apt-get install -y zsh fish
+
+      - name: Build a project
+        run: bash .github/scripts/test-install.sh install.sh --clang
 
   # ── install.ps1 ───────────────────────────────────────────────────────────
   # The Windows installer, against the newest published release (not this
