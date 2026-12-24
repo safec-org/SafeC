@@ -7,6 +7,22 @@ release tags.
 
 ## [Unreleased]
 
+### Breaking
+
+- **`clear()` ends a container's elements.** Using a reference from `get()`,
+  `at()`, `front()` or `peek()`, or a slice from `as_slice()`, after the `Vec`,
+  `HashMap`, `StrMap`, `Queue` or `Stack` it came from was cleared is an error,
+  as it already was after a `push` that may grow the container. If the elements
+  own memory, it was a use after free. Copy the value out first, or take the
+  reference again. It holds for a container of your own that calls
+  `std::elements_gone_()`.
+
+### Fixed
+
+- `StaticVec`, `StaticMap` and `BTree`: `clear()` zeroes the storage also when
+  the elements own something, so a reference or slice taken before it finds
+  empty elements, not freed ones. The compiler doesn't report its use yet.
+
 ## [1.0.0-beta-9] - 2026-12-24
 
 ### Breaking

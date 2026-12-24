@@ -2,15 +2,16 @@
 //
 // For the clear() of a container whose elements live in an array rather than
 // a buffer of its own (StaticVec, StaticMap, BTree). If T holds slices or
-// references, zeroes every element of s: the caller can still reach the array
-// itself, and must not find a stale one there. Also tells the compiler's
-// lifetime checks that they are gone. Does nothing for any other T.
+// references, or was just dropped, zeroes every element of s: the caller can
+// still reach the array itself, and must not find a stale one there. Also
+// tells the compiler's lifetime checks that they are gone. Does nothing for
+// any other T.
 #pragma once
 
 namespace std {
 
-generic<T> void wipe_borrows_([]T s) {
-    if const (holds_borrow_(T)) {
+generic<T> void wipe_elements_([]T s) {
+    if const (holds_borrow_(T) || needs_drop(T)) {
         unsafe {
             unsigned char* p = (unsigned char*)s.ptr;
             unsigned long n = (unsigned long)s.len * (unsigned long)sizeof(T);

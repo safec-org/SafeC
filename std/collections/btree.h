@@ -10,7 +10,7 @@
 // come from a fixed in-struct pool of BTREE_POOL_SIZE nodes (minimum degree
 // BTREE_ORDER, so up to BTREE_MAX_KEYS keys per node), and nodes freed by a
 // merge go on a free list for reuse. Values are stored by value; get() hands
-// out a '?&V' into the pool, valid until the next insert()/remove().
+// out a '?&V' into the pool, valid until the next insert()/remove()/clear().
 //
 // The tree owns its values, which may own something themselves (String,
 // Vec, ...): insert() takes the value by value (overwriting a key drops the
@@ -278,7 +278,7 @@ void BTree::drop_vals_(unsigned long node_idx) {
 generic<V>
 void BTree::clear() {
     if const (needs_drop(V)) self.drop_vals_(self.root);
-    wipe_borrows_(self.pool[..]);
+    wipe_elements_(self.pool[..]);
     self.pool_used = 0;
     self.free_head = 0UL;
     self.root      = 0UL;

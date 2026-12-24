@@ -7,7 +7,7 @@
 //   s.free();
 //
 // Backed by one growing heap buffer: O(1) amortized push/pop. peek() hands
-// out a '?&T' into that buffer, valid until the next push()/free().
+// out a '?&T' into that buffer, valid until the next push()/clear()/free().
 //
 // A Stack owns its elements: it is a Drop type, and T may own something
 // itself (String, Vec, ...). push() takes the element by value (one it

@@ -9,7 +9,7 @@
 //
 // Elements are stored by value in one contiguous heap buffer. Element access
 // hands out '?&T' (null when out of range) — a reference into the buffer,
-// valid until the next call that can reallocate it (push/insert/extend/
+// valid until clear() or the next call that can reallocate it (push/insert/extend/
 // reserve/shrink/drop) — the compiler rejects using one after drop().
 //
 // A Vec owns its buffer and its elements: it is a Drop type (drop() it, or
@@ -47,7 +47,7 @@ struct Vec {
     // ── Element access ──────────────────────────────────────────────────────
     ?&T           get(unsigned long idx) const;      // null if out of range
     &T            at(unsigned long idx) const;       // bounds-checked: panics if out of range
-    []T           as_slice() const;                  // the len elements; valid until the next growth
+    []T           as_slice() const;                  // the len elements; valid until the next growth or clear()
     int           set(unsigned long idx, T value);    // 0 if out of range
     ?&T           front();
     ?&T           back();

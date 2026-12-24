@@ -950,7 +950,7 @@ void Walker::forgetHeld(int obj, const std::string &prefix) {
 }
 
 // Every element of the array whose elements are the cell 'c' was wiped
-// (std's wipe_borrows_(), for a container over an array of the caller's).
+// (std's wipe_elements_(), for a container over an array of the caller's).
 // Only when 'c' is surely that one, whole array.
 void Walker::forgetArray(const CellRef &c) {
     if (c.weak || !strongObj(c.obj) || split_.count(c.obj) || isHeldPath(c.path) ||
@@ -1510,7 +1510,7 @@ void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string
             if (region.empty() && (x.bits & kReset)) region = objs_[canonBase(x.obj)].region;
     }
     std::string after = (b & kFreed) ? "std::dealloc() freed it"
-        : heapCause ? "its buffer may have been reallocated (a push/insert/reserve that grows the container)"
+        : heapCause ? "its buffer may have been reallocated (a push/insert/reserve that grows the container) or emptied (a clear())"
         : "arena_reset<" + region + ">(), arena_destroy<" + region + ">(), or arena_free_to<" +
               region + ">() invalidated it";
     std::string what;
@@ -2440,10 +2440,11 @@ EV Walker::evalCallInner(CallExpr &e) {
                 CellRef c = cellOf(x, kHeld);
                 forgetHeld(c.obj, c.path);
             }
+        moveObjs(args[firstArg].v);   // references to the elements and slices of the buffer dangle
         return r;
     }
 
-    if (fd && fd->name.find("wipe_borrows_") != std::string::npos && args.size() > firstArg) {
+    if (fd && fd->name.find("wipe_elements_") != std::string::npos && args.size() > firstArg) {
         const VSet &v = args[firstArg].v;
         if (v.size() == 1 && !isTrusted(v[0].obj) && !isElemView(v[0].obj)) forgetArray(cellOf(v[0], ""));
         return r;
@@ -2694,7 +2695,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
             if (b & kFreed)
                 report(e.loc, "call to '" + calleeName + "' reads a &heap reference after std::dealloc() freed it");
             else if (b & kMoved)
-                report(e.loc, "call to '" + calleeName + "' reads an element reference after its buffer may have been reallocated");
+                report(e.loc, "call to '" + calleeName + "' reads an element reference after its buffer may have been reallocated or emptied");
             else if (b & kScope) {
                 std::string var = "a local variable";
                 for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
