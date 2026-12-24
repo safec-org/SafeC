@@ -871,11 +871,19 @@ int check_slice(int e) {
     // nothing to check the range against ('extern int a[]'), as for a pointer
     int at = bt;
     if (k == TY_REF) { at = g_ty[bt].base; }
-    if (g_ty[at].kind == TY_ARRAY && g_ty[at].n < 0 && in_unsafe() == 0) {
+    int unsized = g_ty[at].kind == TY_ARRAY && g_ty[at].n < 0;
+    if (unsized == 1 && in_unsafe() == 0) {
         msg_reset();
         msg_lit("slicing '");
         msg_type(at);
         msg_lit("', an array of unknown size, requires 'unsafe' block");
+        error_node(e);
+    }
+    if (g_node[e].c == 0 && (unsized == 1 || k == TY_PTR)) {
+        msg_reset();
+        msg_lit("slicing '");
+        msg_type(bt);
+        msg_lit("' needs an end ('p[i..j]'): its length isn't known");
         error_node(e);
     }
     if (k == TY_ARRAY) { el = g_ty[bt].base; mark_addr(g_node[e].a); }
