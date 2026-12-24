@@ -4475,7 +4475,7 @@ llvm::Value *CodeGen::genSlice(SliceExpr &e, FnEnv &env) {
         genExpr(*e.end, env), i64Ty) : arrLen;
 
     if (!endVal) {
-        // Pointer with no end — can't determine length; use 0 as fallback
+        // A pointer with no end: Sema has reported it.
         endVal = llvm::ConstantInt::get(i64Ty, 0);
     }
 

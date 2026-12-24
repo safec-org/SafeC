@@ -5284,8 +5284,11 @@ TypePtr Sema::checkSlice(SliceExpr &e) {
     // Nothing to check the range against ('int a[]' parameter, 'extern int
     // a[]'): the same bar as for a pointer.
     TypePtr arr = baseTy->kind == TypeKind::Reference ? static_cast<ReferenceType &>(*baseTy).base : baseTy;
-    if (arr && arr->kind == TypeKind::Array && static_cast<ArrayType &>(*arr).size < 0 && !inUnsafeScope())
+    bool unsized = arr && arr->kind == TypeKind::Array && static_cast<ArrayType &>(*arr).size < 0;
+    if (unsized && !inUnsafeScope())
         diag_.error(e.loc, "slicing '" + arr->str() + "', an array of unknown size, requires 'unsafe' block");
+    if (!e.end && (unsized || baseTy->kind == TypeKind::Pointer))
+        diag_.error(e.loc, "slicing '" + baseTy->str() + "' needs an end ('p[i..j]'): its length isn't known");
     if (baseTy->kind == TypeKind::Array) {
         elemTy = static_cast<ArrayType &>(*baseTy).element;
         constElem = isReadOnlyPlace(*e.base);

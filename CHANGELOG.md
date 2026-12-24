@@ -19,6 +19,10 @@ release tags.
   so a container reused in a loop is emptied with `clear()` first, or declared
   inside the loop. A container of your own whose `clear()` only resets a
   length calls `std::elements_gone_(self.data)` there.
+- **Slicing a pointer without an end is an error** (`p[1..]`, `p[..]`; also in
+  scc), and so is slicing an array of unknown size (an `int a[]` parameter)
+  that way. The length isn't known: `p[..]` was empty and `p[1..]` had the
+  length -1. Write the end: `p[1..n]`.
 
 ### Fixed
 
