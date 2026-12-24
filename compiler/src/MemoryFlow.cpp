@@ -85,6 +85,7 @@ constexpr uint8_t kFreed = 1;   // std::dealloc() may have freed it
 constexpr uint8_t kReset = 2;   // an arena reset/destroy/free_to may have invalidated it
 constexpr uint8_t kMoved = 4;   // an element reference whose buffer a realloc may have moved
 constexpr uint8_t kScope = 8;   // points into a local variable whose block has ended
+constexpr uint8_t kCleared = 16; // points to an element of an in-place container that was cleared
 constexpr int kMaxDerefs = 3;   // deeper entry paths share one collapsed object
 constexpr int kMaxIters  = 200;
 
@@ -181,6 +182,30 @@ bool isWiped(const std::vector<std::string> &eps) { return eps.size() == 1 && ep
 // Wiped only if it is on both of the joined paths.
 void joinWiped(std::vector<std::string> &joined, bool both) {
     if (!both) joined.erase(std::remove(joined.begin(), joined.end(), kWiped), joined.end());
+}
+
+// A '#' in a View's prefix marks a reference that a container over in-place
+// storage handed out ('&self.data[i]'): what precedes it is the element.
+// The storage's own references and slices have none, so a clear() can tell
+// them apart (see Walker::clearRefs). Cell paths never contain it.
+std::string unmark(std::string p) {
+    p.erase(std::remove(p.begin(), p.end(), '#'), p.end());
+    return p;
+}
+int selectors(const std::string &p) {
+    return (int)std::count_if(p.begin(), p.end(), [](char c) { return c == '.' || c == '['; });
+}
+int markOf(const std::string &p) {
+    size_t i = p.rfind('#');
+    return i == std::string::npos ? -1 : selectors(p.substr(0, i));
+}
+// 'p' with the mark after its first 'n' selectors (none if n < 0).
+std::string withMark(const std::string &p, int n) {
+    if (n < 0) return p;
+    size_t i = 0;
+    for (; i < p.size(); ++i)
+        if ((p[i] == '.' || p[i] == '[') && n-- == 0) break;
+    return p.substr(0, i) + "#" + p.substr(i);
 }
 
 bool hasStar(const std::string &p) { return p.find("[*]") != std::string::npos; }
@@ -398,13 +423,14 @@ struct Summary {
     std::set<std::string> frees;                              // entry objects it may free
     std::set<std::string> moves;                              // entry objects it may move (realloc): element references into them dangle
     std::set<std::string> splits;                             // entry arrays it takes slices of a part of
+    std::vector<Term> clears;                                 // in-place storage whose container it may clear (sorted)
     std::set<std::string> resets;                             // regions it may reset/destroy
     std::set<std::pair<std::string, std::string>> freeTos;    // (region, mark's entry path)
     std::set<std::string> uses;                               // entry cells it reads as references
     std::map<std::string, FactCells> writes;                  // designator -> its cells at exit
     FactCells ret;
     bool operator==(const Summary &o) const {
-        return frees == o.frees && moves == o.moves && splits == o.splits && resets == o.resets && freeTos == o.freeTos && uses == o.uses &&
+        return frees == o.frees && moves == o.moves && splits == o.splits && clears == o.clears && resets == o.resets && freeTos == o.freeTos && uses == o.uses &&
                writes == o.writes && ret == o.ret;
     }
 };
@@ -446,7 +472,8 @@ struct State {
 // element's address ('&buf[i]') is then an element view of it (see
 // isElemView) rather than an untracked pointer.
 struct CellRef { int obj; std::string path; uint8_t bits = 0; bool weak = false; int elem = -1;
-                 bool held = false; };   // held: 'path' is within that element, whose borrows are tracked
+                 bool held = false;     // 'path' is within that element, whose borrows are tracked
+                 int mark = -1; };      // reached through a marked reference (see unmark): its selectors
 
 struct EV {
     VSet v;
@@ -550,6 +577,7 @@ private:
     void freshAlloc(int mr, int old, const std::string &region);
     void freeObjs(const VSet &v);
     void moveObjs(const VSet &v);
+    void clearRefs(const VSet &v);
     void staleBorrows(const VSet &v);
     void resetRegion(const std::string &region, bool fromUnknownMark);
     void freeTo(const std::string &region, const VSet &marks);
@@ -866,6 +894,8 @@ int Walker::viewObj(int base, std::string prefix) {
     }
     if (prefix.empty()) return base;
     prefix = normPath(prefix);
+    if (size_t m = prefix.rfind('#'); m != std::string::npos)   // only the innermost mark counts
+        prefix = unmark(prefix.substr(0, m)) + prefix.substr(m);
     ObjInfo oi = objInfo(OK::View);
     oi.base = base;
     oi.prefix = prefix;
@@ -924,7 +954,8 @@ CellRef Walker::cellOf(const VEnt &e, const std::string &sel) const {
         if (h == std::string::npos) return {trusted_, "", e.bits, false, e.obj};
         return {trusted_, normPath(oi.prefix.substr(h + 2) + sel), e.bits, false, e.obj, true};
     }
-    if (oi.kind == OK::View) return {oi.base, normPath(oi.prefix + sel), e.bits};
+    if (oi.kind == OK::View)
+        return {oi.base, normPath(unmark(oi.prefix) + sel), e.bits, false, -1, false, markOf(oi.prefix)};
     return {e.obj, normPath(sel), e.bits};
 }
 
@@ -938,7 +969,7 @@ CellRef Walker::heldCell(const CellRef &c) const {
     int base = c.elem;
     std::string pre;
     if (objs_[base].kind == OK::View) { pre = objs_[base].prefix; base = objs_[base].base; }
-    pre = pre.substr(0, pre.find('@'));
+    pre = unmark(pre.substr(0, pre.find('@')));
     return {base, normPath(pre + kHeld + c.path), c.bits, true};
 }
 
@@ -1354,6 +1385,41 @@ void Walker::moveObjs(const VSet &v) {
     for (auto &d : cur_.deep) fix(d.second.vals);
 }
 
+// The container over the in-place storage 'v' was cleared: the references to
+// elements it handed out dangle, but not the storage itself, nor another
+// container's elements in the rest of an array they share.
+void Walker::clearRefs(const VSet &v) {
+    std::vector<std::pair<int, std::string>> places;
+    for (auto &e : v) {
+        if (isTrusted(e.obj) || isElemView(e.obj)) continue;
+        int b = canonBase(e.obj);
+        std::string p = objs_[e.obj].kind == OK::View ? starAll(unmark(objs_[e.obj].prefix)) : "";
+        if (split_.count(b) || std::count(p.begin(), p.end(), '[') > 1) continue;
+        places.push_back({b, p});
+        Term t = termOf({viewObj(b, p), 0});
+        if (t.kind != 'G' && !(t.kind == 'E' && epRooted(t.key))) continue;
+        auto it = std::lower_bound(summary.clears.begin(), summary.clears.end(), t);
+        if (it == summary.clears.end() || *it != t) summary.clears.insert(it, t);
+    }
+    if (places.empty()) return;
+    auto fix = [&](VSet &vs) {
+        for (auto &x : vs) {
+            const ObjInfo &oi = objs_[x.obj];
+            if (oi.kind != OK::View || isElemView(x.obj)) continue;
+            int mark = markOf(oi.prefix);
+            if (mark < 0) continue;
+            std::string p = starAll(unmark(oi.prefix));
+            for (auto &pl : places)
+                if (oi.base == pl.first && mark >= selectors(pl.second) && underPrefix(p, pl.second)) x.bits |= kCleared;
+        }
+    };
+    for (auto &om : cur_.mem) {
+        for (auto &kv : om.second.vals) fix(kv.second);
+        fix(om.second.any);
+    }
+    for (auto &d : cur_.deep) fix(d.second.vals);
+}
+
 void Walker::resetRegion(const std::string &region, bool fromUnknownMark) {
     if (!fromUnknownMark) summary.resets.insert(region);
     std::set<int> bases;
@@ -1485,6 +1551,19 @@ VSet Walker::load(const std::vector<CellRef> &cells, const TypePtr &ty, const Ex
     return out;
 }
 
+// Is 'e' an element of an array or slice in a field of 'self' (or a part of
+// one)? Its address is what a container's get() hands out.
+static bool isOwnElement(const Expr &e0) {
+    const Expr *e = &e0;
+    bool index = false, field = false;
+    while (true) {
+        if (e->kind == ExprKind::Subscript) { index = true; field = false; e = static_cast<const SubscriptExpr &>(*e).base.get(); }
+        else if (e->kind == ExprKind::Member || e->kind == ExprKind::Arrow) { field = true; e = static_cast<const MemberExpr &>(*e).base.get(); }
+        else break;
+    }
+    return index && field && e->kind == ExprKind::Ident && static_cast<const IdentExpr &>(*e).name == "self";
+}
+
 // form: 0 a named variable, 1 a field/element, 2 through a reference
 void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string &name) {
     if (quiet_ || unsafe_ || !cur_.live) return;
@@ -1500,6 +1579,13 @@ void Walker::checkLoad(const Expr &e, const VSet &v, int form, const std::string
         report(e.loc, "use of " + (form == 0 ? "'" + name + "'" : std::string("a value read through ") +
                           (form == 1 ? "a struct field/array element" : "a reference")) +
                           " (a " + (slice ? "slice of " : "reference to ") + var + ") after " + var + " went out of scope");
+        return;
+    }
+    if ((b & kCleared) && !(b & kFreed)) {
+        report(e.loc, "use of " + (form == 0 ? "'" + name + "'" : std::string("a value read through ") +
+                          (form == 1 ? "a struct field/array element" : "a reference")) +
+                          (slice ? " (a slice of a container's element)" : " (a reference to a container's element)") +
+                          " after clear() emptied the container");
         return;
     }
     bool heapCause = (b & (kFreed | kMoved)) != 0;
@@ -1752,7 +1838,8 @@ EV Walker::rval(Expr &e) {
             for (auto &c : cells) vsAdd(r.v, elemView(c.elem, c.held, c.path), c.bits);
             return r;
         }
-        for (auto &c : cells) vsAdd(r.v, viewObj(c.obj, c.path), c.bits);
+        bool elem = isOwnElement(*static_cast<UnaryExpr &>(e).operand);
+        for (auto &c : cells) vsAdd(r.v, viewObj(c.obj, withMark(c.path, elem ? INT_MAX : c.mark)), c.bits);
         return r;
     }
     case ExprKind::Unary: {
@@ -1928,7 +2015,7 @@ EV Walker::rval(Expr &e) {
         bool part = !slicesWhole(se);
         if (bt && bt->kind == TypeKind::Array) {
             for (auto &c : lval(*se.base)) {
-                vsAdd(r.v, viewObj(c.obj, normPath(c.path + "[*]")), c.bits);
+                vsAdd(r.v, viewObj(c.obj, withMark(normPath(c.path + "[*]"), c.mark)), c.bits);
                 if (part) splitObj(c.obj);
             }
         } else {
@@ -2446,6 +2533,7 @@ EV Walker::evalCallInner(CallExpr &e) {
 
     if (fd && fd->name.find("wipe_elements_") != std::string::npos && args.size() > firstArg) {
         const VSet &v = args[firstArg].v;
+        clearRefs(v);
         if (v.size() == 1 && !isTrusted(v[0].obj) && !isElemView(v[0].obj)) forgetArray(cellOf(v[0], ""));
         return r;
     }
@@ -2481,13 +2569,13 @@ void Walker::staleBorrows(const VSet &v) {
     std::vector<std::pair<int, std::string>> places;
     for (auto &e : v) {
         if (isTrusted(e.obj) || isElemView(e.obj)) continue;
-        places.push_back({canonBase(e.obj), objs_[e.obj].kind == OK::View ? objs_[e.obj].prefix : ""});
+        places.push_back({canonBase(e.obj), objs_[e.obj].kind == OK::View ? unmark(objs_[e.obj].prefix) : ""});
     }
     if (places.empty()) return;
     auto fix = [&](VSet &vs) {
         for (auto &x : vs) {
             if (!isElemView(x.obj)) continue;
-            const std::string &p = objs_[x.obj].prefix;
+            const std::string p = unmark(objs_[x.obj].prefix);
             for (auto &pl : places)
                 if (canonBase(x.obj) == pl.first && p.compare(0, pl.second.size(), pl.second) == 0 &&
                     std::strchr(".[@", p[pl.second.size()]))
@@ -2696,6 +2784,8 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
                 report(e.loc, "call to '" + calleeName + "' reads a &heap reference after std::dealloc() freed it");
             else if (b & kMoved)
                 report(e.loc, "call to '" + calleeName + "' reads an element reference after its buffer may have been reallocated or emptied");
+            else if ((b & kCleared) && !(b & kScope))
+                report(e.loc, "call to '" + calleeName + "' reads a reference to a container's element after clear() emptied the container");
             else if (b & kScope) {
                 std::string var = "a local variable";
                 for (auto &x : v) if (x.bits & kScope) { var = objName(canonBase(x.obj)); break; }
@@ -2727,6 +2817,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
     for (auto &sp : s.splits) for (auto &x : resolveObjs(sp, argObjs, nullptr)) splitObj(x.obj);
     std::vector<VSet> moved;
     for (auto &m : s.moves) moved.push_back(resolveObjs(m, argObjs, nullptr));
+    VSet cleared = mapTerms(s.clears, argObjs, e, callee, nullptr);
     std::vector<std::pair<std::string, VSet>> freeTos;
     for (auto &ft : s.freeTos) freeTos.push_back({ft.first, resolveObjs(ft.second, argObjs, nullptr)});
     struct Pending {
@@ -2794,6 +2885,7 @@ EV Walker::applySummary(const Expr &e, FunctionDecl *callee, const Summary &s, s
         freeObjs(v);
     }
     for (auto &v : moved) moveObjs(v);
+    clearRefs(cleared);
     for (auto &d : freedDeep) {
         if (epRooted(d)) summary.frees.insert(d + "~");
         addDeep(d, kFreed, {});
@@ -4144,6 +4236,7 @@ Summary joinSummary(const Summary &a, const Summary &b) {
     r.frees.insert(b.frees.begin(), b.frees.end());
     r.moves.insert(b.moves.begin(), b.moves.end());
     r.splits.insert(b.splits.begin(), b.splits.end());
+    sortedUnion(r.clears, b.clears);
     r.resets.insert(b.resets.begin(), b.resets.end());
     r.freeTos.insert(b.freeTos.begin(), b.freeTos.end());
     r.uses.insert(b.uses.begin(), b.uses.end());
