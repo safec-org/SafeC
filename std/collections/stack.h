@@ -99,6 +99,7 @@ void Stack::clear() {
         unsigned long i = 0UL;
         while (i < self.top) { unsafe { drop(self.data[i]); } i = i + 1UL; }
     }
+    elements_gone_(self.data);
     self.top = 0UL;
 }
 

@@ -7,6 +7,25 @@ release tags.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Slices and references stored in a container are followed.** Pushing a
+  slice of a local array into a `Vec`, `HashMap`, `Queue`, `Stack` or your own
+  buffer-backed container, on its own or in a struct, and reading it back
+  after that array went out of scope is an error; so is returning such a
+  container, or storing the slice in a caller's or a global one. The same goes
+  for a slice of another container that has since grown or been dropped.
+  Dropping the container is always fine. The elements are tracked together,
+  so a container reused in a loop is emptied with `clear()` first, or declared
+  inside the loop. A container of your own whose `clear()` only resets a
+  length calls `std::elements_gone_(self.data)` there.
+
+### Fixed
+
+- `safec --emit-bin` no longer prints clang's "overriding the module target
+  triple" warning when clang spells the host's name differently from `safec`
+  (Ubuntu's does).
+
 ## [1.0.0-beta-8] - 2026-12-24
 
 ### Breaking

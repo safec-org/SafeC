@@ -206,7 +206,8 @@ These safec errors are not reported (the program compiles):
   It does not track element references into a container's buffer (what
   `Vec::at`/`get` and the maps' `get` return), so one held across a call
   that reallocates or frees the buffer (a `push`, a rehashing `insert`) is
-  not reported; safec reports it. Apart from that
+  not reported; safec reports it. Nor does it follow slices and references
+  stored in a container. Apart from that
   (`lifetimes/container_refs_err.sc`), the two compilers agree on accept
   or reject for every test in safec's own `compiler/tests/lifetimes`
   suite; on a few `EXPECT-ERROR` tests there that need aliasing seen only
