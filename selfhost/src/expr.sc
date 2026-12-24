@@ -896,7 +896,29 @@ int check_cast(int e) {
     g_node[e].c = t;
     int op = g_node[e].a;
     int st = 0;
-    if (g_node[op].kind == E_INITLIST) { st = check_initlist(op, t); }
+    if (g_node[op].kind == E_INITLIST) {
+        st = check_initlist(op, t);
+        // '(int[]){1, 2}' takes its size from the list
+        if (g_ty[t].kind == TY_ARRAY && g_ty[t].n == -1 && g_node[op].ival > 0L) {
+            t = ty_array_f(g_ty[t].base, (int)g_node[op].ival, g_ty[t].flags);
+            g_node[e].c = t;
+            g_node[op].ty = t;
+            st = t;
+        }
+        // (C++ Sema::requireSizedLiteral)
+        int u = t;
+        while (g_ty[u].kind == TY_ARRAY) {
+            if (g_ty[u].n < 0) {
+                msg_reset();
+                msg_lit("compound literal has incomplete type '");
+                msg_type(t);
+                msg_lit("': give the array a size or a non-empty initializer list");
+                error_node(e);
+                return TY_ERROR;
+            }
+            u = g_ty[u].base;
+        }
+    }
     else { st = check_expr(op); }
     // a slice is a (pointer, length) pair, not a pointer
     if (g_ty[st].kind == TY_SLICE && g_ty[t].kind != TY_SLICE && is_err(t) == 0) {

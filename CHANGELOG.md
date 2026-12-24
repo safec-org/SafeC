@@ -7,6 +7,20 @@ release tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Using an array parameter with no size (`int a[]`) as a value no longer
+  crashes the compiler**: slicing it (`a[0..2]`), converting it to a pointer
+  (`int* p = a;`, `(int*)a`, `a + 1`) or passing it on. The same goes for a
+  `typeof(a)` variable and a variable-length array. Such an array is sliced
+  like a pointer: its length is unknown, so the bounds aren't checked.
+  Assigning to one (`a = p;`) repoints it; it wrote over its elements.
+- **The elements of a variable-length array are in its own storage.** Indexing
+  one wrote past an 8-byte variable on the stack instead.
+- **A compound literal takes its array size from its list**: `(int[]){1, 2}`
+  is an `int[2]`. It crashed the compiler. With an empty list, or an unsized
+  inner dimension (`(int[2][]){...}`), it is an error, also in scc.
+
 ## [1.0.0-beta-8] - 2026-12-24
 
 ### Breaking

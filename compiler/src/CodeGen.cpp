@@ -2585,6 +2585,12 @@ void CodeGen::initStaticLocal(VarDeclStmt &s, llvm::GlobalVariable *gv, llvm::Gl
     builder_.SetInsertPoint(contBB);
 }
 
+// An array with no static size ('T a[]' parameter, 'typeof(a)' of one, VLA)
+// is a bare pointer to its elements (see lowerType).
+static bool isPointerLikeArray(const TypePtr &t) {
+    return t && t->kind == TypeKind::Array && static_cast<const ArrayType &>(*t).size < 0;
+}
+
 void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
     auto typeToUse = s.resolvedType ? s.resolvedType : s.declType;
     // Function pointer types (fn RetType(Params)) must be stored as opaque ptr,
@@ -2678,7 +2684,8 @@ void CodeGen::genVarDecl(VarDeclStmt &s, FnEnv &env) {
         // array's address, same as a call argument would.
         bool needsDecay = s.init->type && s.init->type->kind == TypeKind::Array &&
                           typeToUse && (typeToUse->kind == TypeKind::Pointer ||
-                                        typeToUse->kind == TypeKind::Reference);
+                                        typeToUse->kind == TypeKind::Reference ||
+                                        isPointerLikeArray(typeToUse));
         auto *val = needsDecay ? decayArrayToPtr(*s.init, env) : genExpr(*s.init, env);
         val = coerceScalar(val, allocaTy, s.init->type);
         val = coerceToOptional(val, s.init->type, typeToUse);
@@ -2866,6 +2873,7 @@ llvm::Value *CodeGen::genExpr(Expr &e, FnEnv &env) {
 llvm::Value *CodeGen::decayArrayToPtr(Expr &a, FnEnv &env) {
     auto *arrAddr = genLValue(a, env);
     auto *arrTy   = lowerType(a.type);
+    if (isPointerLikeArray(a.type)) return arrAddr;   // element 0's address already
     auto *Int64Ty = llvm::Type::getInt64Ty(ctx_);
     return builder_.CreateGEP(arrTy, arrAddr,
         { llvm::ConstantInt::get(Int64Ty, 0), llvm::ConstantInt::get(Int64Ty, 0) },
@@ -2967,16 +2975,8 @@ llvm::Value *CodeGen::genIdent(IdentExpr &e, FnEnv &env, bool wantAddr) {
             // pointer VALUE (a load), not this alloca's own address. A real
             // array-typed local's alloca IS the storage, so its address is
             // correct as-is; distinguish by checking what got allocated.
-            // Excludes a VLA (ArrayType::size == -2, see genVarDecl): that
-            // alloca is *itself* a plain pointer-typed local variable slot
-            // (holding the address of the separately-allocated dynamic
-            // storage), exactly like an ordinary 'T* p' — its own address
-            // is what genSubscript's pointer-fallback path expects to load
-            // the pointer value from, same one level of indirection as any
-            // other pointer variable, not two.
-            bool isVLA = e.type && e.type->kind == TypeKind::Array &&
-                         static_cast<ArrayType &>(*e.type).size == -2;
-            if (e.type && e.type->kind == TypeKind::Array && !isVLA &&
+            // A VLA's alloca (see genVarDecl) is such a pointer slot too.
+            if (e.type && e.type->kind == TypeKind::Array &&
                 !it->second->getAllocatedType()->isArrayTy()) {
                 return builder_.CreateLoad(it->second->getAllocatedType(), it->second, e.name);
             }
@@ -3386,12 +3386,7 @@ llvm::Value *CodeGen::genBinary(BinaryExpr &e, FnEnv &env) {
     // Array+int arithmetic: T[N] + int → T* via GEP (array decay)
     if (e.left->type && e.left->type->kind == TypeKind::Array &&
         (e.op == BinaryOp::Add || e.op == BinaryOp::Sub)) {
-        auto *arrAddr  = genLValue(*e.left, env);
-        auto *arrTy    = lowerType(e.left->type);
-        auto *Int64Ty  = llvm::Type::getInt64Ty(ctx_);
-        auto *arrDecay = builder_.CreateGEP(arrTy, arrAddr,
-            { llvm::ConstantInt::get(Int64Ty, 0), llvm::ConstantInt::get(Int64Ty, 0) },
-            "arrdecay");
+        auto *arrDecay = decayArrayToPtr(*e.left, env);
         auto *rhs = indexToI64(builder_, genExpr(*e.right, env), e.right->type);
         if (e.op == BinaryOp::Sub) rhs = builder_.CreateNeg(rhs);
         auto &at = static_cast<ArrayType &>(*e.left->type);
@@ -4434,13 +4429,9 @@ llvm::Value *CodeGen::genSlice(SliceExpr &e, FnEnv &env) {
 
     if (e.base->type->kind == TypeKind::Array) {
         auto &at = static_cast<ArrayType &>(*e.base->type);
-        auto *arrAddr = genLValue(*e.base, env);
-        auto *arrTy   = lowerType(e.base->type);
-        // Pointer to element 0
-        basePtr = builder_.CreateGEP(arrTy, arrAddr,
-            {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 0)},
-            "slice.base");
-        arrLen = llvm::ConstantInt::get(i64Ty, at.size);
+        basePtr = decayArrayToPtr(*e.base, env);
+        // No static size: like a pointer, its length is unknown.
+        if (at.size >= 0) arrLen = llvm::ConstantInt::get(i64Ty, at.size);
     } else if (e.base->type->kind == TypeKind::Slice) {
         // Re-slicing a slice
         auto *slBaseTy = lowerType(e.base->type);
@@ -4463,12 +4454,8 @@ llvm::Value *CodeGen::genSlice(SliceExpr &e, FnEnv &env) {
         auto &rt = static_cast<ReferenceType &>(*e.base->type);
         if (rt.base->kind == TypeKind::Array) {
             auto &at = static_cast<ArrayType &>(*rt.base);
-            auto *refPtr = genExpr(*e.base, env); // loads the pointer
-            auto *arrTy  = lowerType(rt.base);
-            basePtr = builder_.CreateGEP(arrTy, refPtr,
-                {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 0)},
-                "slice.refbase");
-            arrLen = llvm::ConstantInt::get(i64Ty, at.size);
+            basePtr = genExpr(*e.base, env); // the array's address, so element 0's
+            if (at.size >= 0) arrLen = llvm::ConstantInt::get(i64Ty, at.size);
         } else {
             basePtr = genExpr(*e.base, env);
             arrLen = nullptr;
@@ -4820,13 +4807,7 @@ llvm::Value *CodeGen::genCast(CastExpr &e, FnEnv &env) {
     // Must use the address of the array, not the loaded value.
     if (dstTy->isPointerTy() && e.operand->type &&
         e.operand->type->kind == TypeKind::Array) {
-        auto *arrAddr  = genLValue(*e.operand, env);
-        auto *arrTy    = lowerType(e.operand->type);
-        // GEP to element 0: &arr[0] — gives a ptr to the first element.
-        return builder_.CreateGEP(arrTy, arrAddr,
-            { llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0),
-              llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0) },
-            "arraydecay");
+        return decayArrayToPtr(*e.operand, env);
     }
 
     // Scalar lvalue → Reference: (&region T)lvalueExpr, e.g. '(&stack u8)data[0]'.
@@ -5004,9 +4985,16 @@ llvm::Value *CodeGen::genAssign(AssignExpr &e, FnEnv &env) {
     // needs its address, not an attempted load of the whole array.
     bool rhsNeedsDecay = e.rhs->type && e.rhs->type->kind == TypeKind::Array &&
                          e.lhs->type && (e.lhs->type->kind == TypeKind::Pointer ||
-                                         e.lhs->type->kind == TypeKind::Reference);
+                                         e.lhs->type->kind == TypeKind::Reference ||
+                                         isPointerLikeArray(e.lhs->type));
     auto *rhs   = rhsNeedsDecay ? decayArrayToPtr(*e.rhs, env) : genExpr(*e.rhs, env);
     auto *addr  = genLValue(*e.lhs, env);
+    // 'a = p' of an array parameter 'a' repoints it: store to the variable's
+    // own slot, not to the elements its lvalue is the address of.
+    if (isPointerLikeArray(e.lhs->type) && e.lhs->kind == ExprKind::Ident) {
+        auto it = env.locals.find(static_cast<IdentExpr &>(*e.lhs).name);
+        if (it != env.locals.end()) addr = it->second;
+    }
     auto *lhsTy = e.lhs->type ? lowerType(e.lhs->type) : rhs->getType();
     bool vol    = isVolatileLValue(*e.lhs, env);
 
