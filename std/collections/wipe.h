@@ -4,8 +4,9 @@
 // a buffer of its own (StaticVec, StaticMap, BTree). If T holds slices or
 // references, or was just dropped, zeroes every element of s: the caller can
 // still reach the array itself, and must not find a stale one there. Also
-// tells the compiler's lifetime checks that they are gone. Does nothing for
-// any other T.
+// tells the compiler's lifetime checks that they are gone, and that the
+// references get() handed out ('&self.data[i]') dangle. Does nothing at run
+// time for any other T.
 #pragma once
 
 namespace std {

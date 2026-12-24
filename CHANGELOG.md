@@ -16,6 +16,11 @@ release tags.
   own memory, it was a use after free. Copy the value out first, or take the
   reference again. It holds for a container of your own that calls
   `std::elements_gone_()`.
+- The same goes for a reference from `get()` or `top()` of a `StaticVec`,
+  `StaticMap` or `BTree`, and a reference to or slice of part of such an
+  element. The storage stays yours: using the array itself, or your own
+  references and slices of it, is fine. Not reported for containers that share
+  one array (`st[0..2]`, `st[2..4]`) or use a row of a multi-dimensional one.
 - **A generic function's body is checked on its own.** It was checked inside
   the function that first called it, so a call in an `unsafe { }` block let the
   body do unsafe things without one of its own, and the body could see the
@@ -26,7 +31,7 @@ release tags.
 
 - `StaticVec`, `StaticMap` and `BTree`: `clear()` zeroes the storage also when
   the elements own something, so a reference or slice taken before it finds
-  empty elements, not freed ones. The compiler doesn't report its use yet.
+  empty elements, not freed ones.
 
 ## [1.0.0-beta-9] - 2026-12-24
 
